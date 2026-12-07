@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.business import Business
 from app.models.knowledge_base import KnowledgeBase
+from app.models.user import User
 
 from app.schemas.knowledge_base import (
     KnowledgeBaseCreate,
@@ -24,8 +26,11 @@ router = APIRouter(
 )
 def create_knowledge(
     knowledge: KnowledgeBaseCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+
+    assert_business_access(db, user_id=current_user.id, business_id=knowledge.business_id)
 
     business = (
         db.query(Business)
@@ -58,9 +63,11 @@ def create_knowledge(
     response_model=list[KnowledgeBaseResponse]
 )
 def get_knowledge(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(KnowledgeBase).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return db.query(KnowledgeBase).filter(KnowledgeBase.business_id.in_(business_ids)).all()
 
 
 @router.get(
@@ -69,7 +76,8 @@ def get_knowledge(
 )
 def get_knowledge_by_id(
     knowledge_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     knowledge = (
@@ -83,6 +91,8 @@ def get_knowledge_by_id(
             status_code=404,
             detail="Knowledge not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=knowledge.business_id)
 
     return knowledge
 
@@ -94,7 +104,8 @@ def get_knowledge_by_id(
 def update_knowledge(
     knowledge_id: int,
     knowledge_data: KnowledgeBaseUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     knowledge = (
@@ -108,6 +119,9 @@ def update_knowledge(
             status_code=404,
             detail="Knowledge not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=knowledge.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=knowledge_data.business_id)
 
     knowledge.business_id = knowledge_data.business_id
     knowledge.category = knowledge_data.category
@@ -125,7 +139,8 @@ def update_knowledge(
 )
 def delete_knowledge(
     knowledge_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     knowledge = (
@@ -139,6 +154,8 @@ def delete_knowledge(
             status_code=404,
             detail="Knowledge not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=knowledge.business_id)
 
     db.delete(knowledge)
     db.commit()

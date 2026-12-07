@@ -1,5 +1,5 @@
 import re
-from datetime import date, time
+from datetime import time
 import logging
 
 from fastapi import HTTPException
@@ -19,7 +19,12 @@ from app.ai.tool_results import (
     serialize_knowledge,
 )
 
-from app.services.scheduling_service import get_available_slots
+from app.services.scheduling_service import get_available_slots, get_available_days
+from app.services.date_interpretation import (
+    resolve_business_date,
+    resolve_date_range,
+    business_today,
+)
 from app.services.booking_service import create_booking
 from app.services.knowledge_service import search_knowledge
 from app.services.service_service import get_service_by_name
@@ -33,6 +38,12 @@ from app.services.resource_service import (
 from app.services.customer_service import (
     get_customer_by_phone,
     create_customer_if_not_exists,
+)
+
+from app.services.appointment_service import (
+    get_customer_appointments,
+    cancel_customer_appointment,
+    reschedule_customer_appointment,
 )
 
 from app.services.ticket_service import (
@@ -138,8 +149,8 @@ def search_business_knowledge(query: str):
 def find_available_slots(
     resource_id: int,
     service_id: int,
-    appointment_date: date,
-    
+    appointment_date: str,
+
 ):
     """
     Retrieve all available appointment start times for a resource
@@ -149,6 +160,13 @@ def find_available_slots(
     """
 
     context = get_context()
+    try:
+        appointment_date = resolve_business_date(
+            context.db, context.business_id, appointment_date
+        )
+    except (ValueError, HTTPException) as exc:
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        return tool_failure(message=message)
 
     print("Finding available slots")
     print("Business ID:", context.business_id)
@@ -173,6 +191,7 @@ def find_available_slots(
                     "resource_id": resource_id,
                     "service_id": service_id,
                     "appointment_date": str(appointment_date),
+                    "weekday": appointment_date.strftime("%A"),
                     "available": False,
                     "slots": [],
                 },
@@ -184,11 +203,103 @@ def find_available_slots(
                 "resource_id": resource_id,
                 "service_id": service_id,
                 "appointment_date": str(appointment_date),
+                "weekday": appointment_date.strftime("%A"),
                 "available": True,
                 "slots": [
                     str(slot)
                     for slot in slots
                 ],
+            },
+        )
+
+    except Exception as exc:
+        return _handle_tool_error(context, exc)
+
+@tool
+def find_available_days(
+    resource_id: int,
+    service_id: int,
+    date_request: str,
+    preferred_time: str | None = None,
+):
+    """
+    Find dates when a resource is available within a date range.
+
+    If preferred_time is provided, only dates where that exact
+    time is available are returned.
+    """
+
+    context = get_context()
+
+    print("Finding available days")
+    print("Business ID:", context.business_id)
+    print("Resource ID:", resource_id)
+    print("Service ID:", service_id)
+    print("Date request:", date_request)
+    print("Preferred time:", preferred_time)
+
+    try:
+        start_date, end_date, excluded_weekdays = resolve_date_range(
+            date_request,
+            today=business_today(context.db, context.business_id),
+        )
+        parsed_time = None
+
+        if preferred_time is not None:
+            try:
+                parsed_time = parse_time_input(preferred_time)
+
+            except ValueError as exc:
+                return tool_failure(
+                    message=str(exc),
+                    data={
+                        "preferred_time": preferred_time
+                    }
+                )
+
+        available_days = get_available_days(
+            db=context.db,
+            resource_id=resource_id,
+            service_id=service_id,
+            start_date=start_date,
+            end_date=end_date,
+            preferred_time=parsed_time,
+            excluded_weekdays=excluded_weekdays,
+        )
+
+        if not available_days:
+            return tool_success(
+                message="No available dates were found.",
+                data={
+                    "resource_id": resource_id,
+                    "service_id": service_id,
+                    "start_date": str(start_date),
+                    "end_date": str(end_date),
+                    "preferred_time": (
+                        str(parsed_time)
+                        if parsed_time
+                        else None
+                    ),
+                    "available_days": [],
+                },
+            )
+
+        return tool_success(
+            message=(
+                f"Found {len(available_days)} "
+                f"available date(s)."
+            ),
+            data={
+                "resource_id": resource_id,
+                "service_id": service_id,
+                "start_date": str(start_date),
+                "end_date": str(end_date),
+                "preferred_time": (
+                    str(parsed_time)
+                    if parsed_time
+                    else None
+                ),
+                "available_days": available_days,
             },
         )
 
@@ -295,7 +406,7 @@ def parse_time_input(value: str) -> time:
 @tool
 def book_appointment(
     resource_id: int,
-    appointment_date: date,
+    appointment_date: str,
     start_time: str,
     service_id: int,
     special_notes: str | None = None,
@@ -313,6 +424,14 @@ def book_appointment(
         return tool_failure(
             message="The customer has not been identified yet."
         )
+
+    try:
+        appointment_date = resolve_business_date(
+            context.db, context.business_id, appointment_date
+        )
+    except (ValueError, HTTPException) as exc:
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        return tool_failure(message=message)
         
     try:
         parsed_start_time = parse_time_input(start_time)
@@ -603,6 +722,159 @@ def create_customer(
         return tool_success(
             message="Customer is ready for the appointment.",
             data=serialize_customer(customer),
+        )
+
+    except Exception as exc:
+        return _handle_tool_error(context, exc)
+
+# ============================================================
+# APPOINTMENTS
+# ============================================================
+
+@tool
+def list_my_appointments():
+    """
+    List appointments belonging to the current customer.
+    """
+
+    context = get_context()
+
+    if context.customer_id is None:
+        return tool_failure(
+            message="The customer has not been identified yet."
+        )
+
+    print("Getting customer appointments")
+    print("Business ID:", context.business_id)
+    print("Customer ID:", context.customer_id)
+
+    try:
+        appointments = get_customer_appointments(
+            db=context.db,
+            business_id=context.business_id,
+            customer_id=context.customer_id,
+        )
+
+        if not appointments:
+            return tool_success(
+                message="No appointments were found.",
+                data={
+                    "appointments": []
+                },
+            )
+
+        return tool_success(
+            message=f"Found {len(appointments)} appointment(s).",
+            data={
+                "appointments": [
+                    serialize_appointment(appointment)
+                    for appointment in appointments
+                ]
+            },
+        )
+
+    except Exception as exc:
+        return _handle_tool_error(context, exc)
+
+
+@tool
+def cancel_my_appointment(
+    appointment_id: int,
+):
+    """
+    Cancel an appointment belonging to the current customer.
+    """
+
+    context = get_context()
+
+    if context.customer_id is None:
+        return tool_failure(
+            message="The customer has not been identified yet."
+        )
+
+    print("Cancelling appointment")
+    print("Business ID:", context.business_id)
+    print("Customer ID:", context.customer_id)
+    print("Appointment ID:", appointment_id)
+
+    try:
+        appointment = cancel_customer_appointment(
+            db=context.db,
+            business_id=context.business_id,
+            customer_id=context.customer_id,
+            appointment_id=appointment_id,
+        )
+
+        return tool_success(
+            message="Appointment cancelled successfully.",
+            data=serialize_appointment(appointment),
+        )
+
+    except Exception as exc:
+        return _handle_tool_error(context, exc)
+
+
+@tool
+def reschedule_my_appointment(
+    appointment_id: int,
+    new_date: str,
+    new_start_time: str,
+):
+    """
+    Reschedule an appointment belonging to the current customer.
+
+    The new start time may be provided in formats such as:
+    10 AM, 10:00 AM, 10:00, or 14:30.
+    """
+
+    context = get_context()
+
+    if context.customer_id is None:
+        return tool_failure(
+            message="The customer has not been identified yet."
+        )
+
+    try:
+        new_date = resolve_business_date(
+            context.db, context.business_id, new_date
+        )
+    except (ValueError, HTTPException) as exc:
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        return tool_failure(message=message)
+
+    try:
+        parsed_start_time = parse_time_input(
+            new_start_time
+        )
+
+    except ValueError as exc:
+        return tool_failure(
+            message=str(exc),
+            data={
+                "new_start_time": new_start_time
+            }
+        )
+
+    print("Rescheduling appointment")
+    print("Business ID:", context.business_id)
+    print("Customer ID:", context.customer_id)
+    print("Appointment ID:", appointment_id)
+    print("New date:", new_date)
+    print("New start time:", parsed_start_time)
+
+    try:
+        appointment = reschedule_customer_appointment(
+            db=context.db,
+            business_id=context.business_id,
+            customer_id=context.customer_id,
+            appointment_id=appointment_id,
+            new_date=new_date,
+            new_start_time=parsed_start_time,
+        )
+
+        return tool_success(
+            message="Appointment rescheduled successfully.",
+            data=serialize_appointment(appointment),
         )
 
     except Exception as exc:

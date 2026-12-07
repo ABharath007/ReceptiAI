@@ -1,12 +1,12 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class ChatRequest(BaseModel):
-    business_id: int
+    business_slug: str
     message: str
-    session_id: int | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class ChatResponse(BaseModel):
     response: str
-    session_id: int | None = None

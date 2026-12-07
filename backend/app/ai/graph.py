@@ -12,6 +12,7 @@ from app.ai.prompts import SYSTEM_PROMPT
 from app.ai.tools import (
     search_business_knowledge,
     find_available_slots,
+    find_available_days,
     book_appointment,
     find_resources_by_service,
     find_services_by_resource,
@@ -19,6 +20,9 @@ from app.ai.tools import (
     find_customer_by_phone,
     find_service_by_name,
     create_customer,
+    list_my_appointments,
+    cancel_my_appointment,
+    reschedule_my_appointment,
     raise_ticket,
     close_ticket,
     list_open_tickets
@@ -35,6 +39,7 @@ llm = ChatGroq(
 tools = [
     search_business_knowledge,
     find_available_slots,
+    find_available_days,
     book_appointment,
     find_resources_by_service,
     find_services_by_resource,
@@ -44,7 +49,10 @@ tools = [
     create_customer,
     raise_ticket,
     close_ticket,
-    list_open_tickets
+    list_open_tickets,
+    list_my_appointments,
+    cancel_my_appointment,
+    reschedule_my_appointment,
 ]
 
 llm_with_tools = llm.bind_tools(tools)

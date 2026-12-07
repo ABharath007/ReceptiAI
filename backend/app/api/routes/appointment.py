@@ -2,11 +2,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.appointment import Appointment
 from app.models.business import Business
 from app.models.customer import Customer
 from app.models.resource import Resource
+from app.models.user import User
 
 from app.schemas.appointment import (
     AppointmentCreate,
@@ -27,7 +29,10 @@ router = APIRouter(
 )
 def create_appointment(
     appointment: AppointmentCreate,
-    db: Session = Depends(get_db)):
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)):
+
+    assert_business_access(db, user_id=current_user.id, business_id=appointment.business_id)
 
     return create_booking(
     db=db,
@@ -45,11 +50,11 @@ def create_appointment(
     response_model=list[AppointmentResponse]
 )
 def get_appointments(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(
-        Appointment
-    ).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return db.query(Appointment).filter(Appointment.business_id.in_(business_ids)).all()
     
 @router.get(
     "/{appointment_id}",
@@ -57,7 +62,8 @@ def get_appointments(
 )
 def get_appointment(
     appointment_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     appointment = (
         db.query(Appointment)
@@ -72,6 +78,8 @@ def get_appointment(
             status_code=404,
             detail="Appointment not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=appointment.business_id)
 
     return appointment
 
@@ -82,10 +90,12 @@ def get_appointment(
 def update_appointment(
     appointment_id: int,
     appointment_data: AppointmentUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     appointment = (
         db.query(Appointment)
+        .with_for_update()
         .filter(
             Appointment.id == appointment_id
         )
@@ -97,6 +107,33 @@ def update_appointment(
             status_code=404,
             detail="Appointment not found"
         )
+    assert_business_access(db, user_id=current_user.id, business_id=appointment.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=appointment_data.business_id)
+
+    customer = (
+        db.query(Customer)
+        .with_for_update()
+        .filter(
+            Customer.id == appointment_data.customer_id,
+            Customer.business_id == appointment_data.business_id,
+        )
+        .first()
+    )
+    if customer is None:
+        raise HTTPException(status_code=404, detail="Customer not found")
+
+    resource = (
+        db.query(Resource)
+        .with_for_update()
+        .filter(
+            Resource.id == appointment_data.resource_id,
+            Resource.business_id == appointment_data.business_id,
+        )
+        .first()
+    )
+    if resource is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+
     if appointment.status != appointment_data.status:
         appointment = update_appointment_status(db=db, appointment_id=appointment_id, new_status=appointment_data.status)
 
@@ -109,7 +146,11 @@ def update_appointment(
     appointment.status = appointment_data.status
     appointment.special_notes = appointment_data.special_notes
 
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(appointment)
 
     return appointment
@@ -119,7 +160,8 @@ def update_appointment(
 )
 def delete_appointment(
     appointment_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     appointment = (
         db.query(Appointment)
@@ -134,6 +176,8 @@ def delete_appointment(
             status_code=404,
             detail="Appointment not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=appointment.business_id)
 
     db.delete(appointment)
     db.commit()

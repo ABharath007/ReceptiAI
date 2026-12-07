@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
@@ -11,6 +12,7 @@ from app.schemas.conversation_message import (
     ConversationMessageUpdate,
     ConversationMessageResponse
 )
+from app.models.user import User
 
 router = APIRouter(
     prefix="/conversation-messages",
@@ -23,7 +25,8 @@ router = APIRouter(
 )
 def create_message(
     message_data: ConversationMessageCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     session = (
@@ -39,6 +42,8 @@ def create_message(
             status_code=404,
             detail="Conversation session not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=session.business_id)
 
     message = ConversationMessage(
         session_id=message_data.session_id,
@@ -57,11 +62,16 @@ def create_message(
     response_model=list[ConversationMessageResponse]
 )
 def get_messages(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(
-        ConversationMessage
-    ).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return (
+        db.query(ConversationMessage)
+        .join(ConversationSession, ConversationSession.id == ConversationMessage.session_id)
+        .filter(ConversationSession.business_id.in_(business_ids))
+        .all()
+    )
     
 @router.get(
     "/{message_id}",
@@ -69,11 +79,13 @@ def get_messages(
 )
 def get_message(
     message_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     message = (
         db.query(ConversationMessage)
+        .join(ConversationSession, ConversationSession.id == ConversationMessage.session_id)
         .filter(
             ConversationMessage.id == message_id
         )
@@ -85,6 +97,11 @@ def get_message(
             status_code=404,
             detail="Message not found"
         )
+
+    session = db.query(ConversationSession).filter(
+        ConversationSession.id == message.session_id
+    ).first()
+    assert_business_access(db, user_id=current_user.id, business_id=session.business_id)
 
     return message
 
@@ -95,7 +112,8 @@ def get_message(
 def update_message(
     message_id: int,
     message_data: ConversationMessageUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     message = (
@@ -111,6 +129,17 @@ def update_message(
             status_code=404,
             detail="Message not found"
         )
+
+    old_session = db.query(ConversationSession).filter(
+        ConversationSession.id == message.session_id
+    ).first()
+    new_session = db.query(ConversationSession).filter(
+        ConversationSession.id == message_data.session_id
+    ).first()
+    if not new_session:
+        raise HTTPException(status_code=404, detail="Conversation session not found")
+    assert_business_access(db, user_id=current_user.id, business_id=old_session.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=new_session.business_id)
 
     message.session_id = message_data.session_id
     message.sender = message_data.sender
@@ -126,7 +155,8 @@ def update_message(
 )
 def delete_message(
     message_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     message = (
@@ -142,6 +172,11 @@ def delete_message(
             status_code=404,
             detail="Message not found"
         )
+
+    session = db.query(ConversationSession).filter(
+        ConversationSession.id == message.session_id
+    ).first()
+    assert_business_access(db, user_id=current_user.id, business_id=session.business_id)
 
     db.delete(message)
     db.commit()

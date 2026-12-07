@@ -2,10 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.conversation_session import ConversationSession
 from app.models.business import Business
 from app.models.customer import Customer
+from app.models.user import User
 
 from app.schemas.conversation_session import (
     ConversationSessionCreate,
@@ -24,8 +26,11 @@ router = APIRouter(
 )
 def create_conversation_session(
     session_data: ConversationSessionCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+
+    assert_business_access(db, user_id=current_user.id, business_id=session_data.business_id)
 
     business = (
         db.query(Business)
@@ -70,10 +75,12 @@ def create_conversation_session(
     response_model=list[ConversationSessionResponse]
 )
 def get_conversation_sessions(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(
-        ConversationSession
+    business_ids = get_user_business_ids(db, current_user.id)
+    return db.query(ConversationSession).filter(
+        ConversationSession.business_id.in_(business_ids)
     ).all()
     
 @router.get(
@@ -82,7 +89,8 @@ def get_conversation_sessions(
 )
 def get_conversation_session(
     session_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     conversation = (
@@ -98,6 +106,8 @@ def get_conversation_session(
             status_code=404,
             detail="Conversation session not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=conversation.business_id)
 
     return conversation
 
@@ -108,7 +118,8 @@ def get_conversation_session(
 def update_conversation_session(
     session_id: int,
     session_data: ConversationSessionUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     conversation = (
@@ -124,6 +135,15 @@ def update_conversation_session(
             status_code=404,
             detail="Conversation session not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=conversation.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=session_data.business_id)
+    customer = db.query(Customer).filter(
+        Customer.id == session_data.customer_id,
+        Customer.business_id == session_data.business_id,
+    ).first()
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
 
     conversation.business_id = session_data.business_id
     conversation.customer_id = session_data.customer_id
@@ -139,7 +159,8 @@ def update_conversation_session(
 )
 def delete_conversation_session(
     session_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
 
     conversation = (
@@ -155,6 +176,8 @@ def delete_conversation_session(
             status_code=404,
             detail="Conversation session not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=conversation.business_id)
 
     db.delete(conversation)
     db.commit()

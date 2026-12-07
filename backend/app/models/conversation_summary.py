@@ -3,7 +3,8 @@ from sqlalchemy import (
     Integer,
     ForeignKey,
     DateTime,
-    Text
+    Text,
+    Index,
 )
 from sqlalchemy.sql import func
 
@@ -26,7 +27,13 @@ class ConversationSummary(Base):
         nullable=False
     )
 
+    through_sequence_no = Column(Integer, nullable=True)
+
     created_at = Column(
         DateTime(timezone=True),
         server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("ix_conversation_summaries_session_id", "session_id"),
     )

@@ -1,4 +1,7 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
+from app.auth.tokens import validate_jwt_configuration
 from app.api.routes.business import router as business_router
 from app.api.routes.service import router as service_router
 from app.api.routes.resource import router as resource_router
@@ -14,10 +17,18 @@ from app.api.routes.conversation_session import router as conversation_session_r
 from app.api.routes.conversation_message import router as conversation_message_router
 from app.api.routes.conversation_summary import router as conversation_summary_router
 from app.api.routes.chat import router as chat_router
+from app.api.routes.auth import router as auth_router
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_jwt_configuration()
+    yield
+
 
 app = FastAPI(
     title="ReceptiAI",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.include_router(customer_router)
@@ -35,6 +46,7 @@ app.include_router(conversation_session_router)
 app.include_router(conversation_message_router)
 app.include_router(conversation_summary_router)
 app.include_router(chat_router)
+app.include_router(auth_router)
 @app.get("/")
 def home():
     return {"message": "Welcome to ReceptiAI!"}

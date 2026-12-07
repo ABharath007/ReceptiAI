@@ -3,7 +3,8 @@ from sqlalchemy import (
     Integer,
     String,
     ForeignKey,
-    DateTime
+    DateTime,
+    UniqueConstraint,
 )
 from sqlalchemy.sql import func
 
@@ -33,4 +34,12 @@ class Customer(Base):
     created_at = Column(
         DateTime(timezone=True),
         server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "business_id",
+            "id",
+            name="uq_customers_business_id_id",
+        ),
     )

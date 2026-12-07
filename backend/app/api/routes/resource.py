@@ -2,8 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 from app.models.resource import Resource
 from app.models.business import Business
+from app.models.user import User
 from app.schemas.resource import (
     ResourceCreate,
     ResourceUpdate,
@@ -18,8 +20,10 @@ router = APIRouter(
 @router.post("/", response_model=ResourceResponse)
 def create_resource(
     resource: ResourceCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
     business = db.query(Business).filter(Business.id == resource.business_id).first()
     if not business:
         raise HTTPException(status_code=404,detail="Business not found")
@@ -39,14 +43,17 @@ def create_resource(
 
 @router.get("/", response_model=list[ResourceResponse])
 def get_resources(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(Resource).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return db.query(Resource).filter(Resource.business_id.in_(business_ids)).all()
 
 @router.get("/{resource_id}", response_model=ResourceResponse)
 def get_resource(
     resource_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     resource = (
         db.query(Resource)
@@ -59,6 +66,8 @@ def get_resource(
             status_code=404,
             detail="Resource not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
 
     return resource
 
@@ -66,7 +75,8 @@ def get_resource(
 def update_resource(
     resource_id: int,
     resource_data: ResourceUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     resource = (
         db.query(Resource)
@@ -79,6 +89,8 @@ def update_resource(
             status_code=404,
             detail="Resource not found"
         )
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=resource_data.business_id)
     resource.business_id = resource_data.business_id
     resource.name = resource_data.name
     resource.resource_type = resource_data.resource_type
@@ -94,7 +106,8 @@ def update_resource(
 @router.delete("/{resource_id}")
 def delete_resource(
     resource_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     resource = (
         db.query(Resource)
@@ -107,6 +120,8 @@ def delete_resource(
             status_code=404,
             detail="Resource not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
 
     db.delete(resource)
     db.commit()

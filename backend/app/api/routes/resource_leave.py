@@ -2,9 +2,11 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.resource_leave import ResourceLeave
 from app.models.resource import Resource
+from app.models.user import User
 
 from app.schemas.resource_leave import (
     ResourceLeaveCreate,
@@ -23,7 +25,8 @@ router = APIRouter(
 )
 def create_resource_leave(
     leave: ResourceLeaveCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     resource = (
         db.query(Resource)
@@ -36,6 +39,8 @@ def create_resource_leave(
             status_code=404,
             detail="Resource not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
 
     new_leave = ResourceLeave(
         resource_id=leave.resource_id,
@@ -55,11 +60,16 @@ def create_resource_leave(
     response_model=list[ResourceLeaveResponse]
 )
 def get_resource_leaves(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(
-        ResourceLeave
-    ).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return (
+        db.query(ResourceLeave)
+        .join(Resource, Resource.id == ResourceLeave.resource_id)
+        .filter(Resource.business_id.in_(business_ids))
+        .all()
+    )
     
 @router.get(
     "/{leave_id}",
@@ -67,7 +77,8 @@ def get_resource_leaves(
 )
 def get_resource_leave(
     leave_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     leave = (
         db.query(ResourceLeave)
@@ -80,6 +91,9 @@ def get_resource_leave(
             status_code=404,
             detail="Leave not found"
         )
+
+    resource = db.query(Resource).filter(Resource.id == leave.resource_id).first()
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
 
     return leave
 
@@ -90,7 +104,8 @@ def get_resource_leave(
 def update_resource_leave(
     leave_id: int,
     leave_data: ResourceLeaveUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     leave = (
         db.query(ResourceLeave)
@@ -103,6 +118,13 @@ def update_resource_leave(
             status_code=404,
             detail="Leave not found"
         )
+
+    old_resource = db.query(Resource).filter(Resource.id == leave.resource_id).first()
+    new_resource = db.query(Resource).filter(Resource.id == leave_data.resource_id).first()
+    if not new_resource:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    assert_business_access(db, user_id=current_user.id, business_id=old_resource.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=new_resource.business_id)
 
     leave.resource_id = leave_data.resource_id
     leave.start_date = leave_data.start_date
@@ -119,7 +141,8 @@ def update_resource_leave(
 )
 def delete_resource_leave(
     leave_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     leave = (
         db.query(ResourceLeave)
@@ -132,6 +155,9 @@ def delete_resource_leave(
             status_code=404,
             detail="Leave not found"
         )
+
+    resource = db.query(Resource).filter(Resource.id == leave.resource_id).first()
+    assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
 
     db.delete(leave)
     db.commit()

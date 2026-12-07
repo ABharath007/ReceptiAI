@@ -2,8 +2,10 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database.database import get_db
+from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 from app.models.service import Service
 from app.models.business import Business
+from app.models.user import User
 from app.schemas.service import (
     ServiceCreate,
     ServiceUpdate,
@@ -17,8 +19,10 @@ router = APIRouter(
 @router.post("/", response_model=ServiceResponse)
 def create_service(
     service: ServiceCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
+    assert_business_access(db, user_id=current_user.id, business_id=service.business_id)
     business = db.query(Business).filter(Business.id == service.business_id).first()
     if not business:
         raise HTTPException(status_code=404,detail="Business not found")
@@ -38,14 +42,17 @@ def create_service(
 
 @router.get("/", response_model=list[ServiceResponse])
 def get_services(
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    return db.query(Service).all()
+    business_ids = get_user_business_ids(db, current_user.id)
+    return db.query(Service).filter(Service.business_id.in_(business_ids)).all()
 
 @router.get("/{service_id}", response_model=ServiceResponse)
 def get_service(
     service_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     service = (
         db.query(Service)
@@ -58,6 +65,8 @@ def get_service(
             status_code=404,
             detail="Service not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=service.business_id)
 
     return service
 
@@ -65,7 +74,8 @@ def get_service(
 def update_service(
     service_id: int,
     service_data: ServiceUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     service = (
         db.query(Service)
@@ -78,6 +88,9 @@ def update_service(
             status_code=404,
             detail="Service not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=service.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=service_data.business_id)
 
     service.business_id = service_data.business_id
     service.name = service_data.name
@@ -94,7 +107,8 @@ def update_service(
 @router.delete("/{service_id}")
 def delete_service(
     service_id: int,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     service = (
         db.query(Service)
@@ -107,6 +121,8 @@ def delete_service(
             status_code=404,
             detail="Service not found"
         )
+
+    assert_business_access(db, user_id=current_user.id, business_id=service.business_id)
 
     db.delete(service)
     db.commit()

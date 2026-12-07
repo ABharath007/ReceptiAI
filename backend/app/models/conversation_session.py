@@ -1,8 +1,13 @@
 from sqlalchemy import (
+    CheckConstraint,
     Column,
     Integer,
     ForeignKey,
-    DateTime
+    DateTime,
+    ForeignKeyConstraint,
+    Index,
+    String,
+    UniqueConstraint,
 )
 from sqlalchemy.sql import func
 
@@ -23,8 +28,26 @@ class ConversationSession(Base):
     customer_id = Column(
         Integer,
         ForeignKey("customers.id"),
-        nullable=False
+        nullable=True,
     )
+
+    channel = Column(
+        String(24),
+        nullable=False,
+        default="web",
+        server_default="web",
+    )
+
+    status = Column(
+        String(24),
+        nullable=False,
+        default="active",
+        server_default="active",
+    )
+
+    access_token_hash = Column(String(64), nullable=True)
+    channel_identity_hash = Column(String(64), nullable=True)
+    active_identity_hash = Column(String(64), nullable=True)
 
     started_at = Column(
         DateTime(timezone=True),
@@ -33,4 +56,52 @@ class ConversationSession(Base):
 
     ended_at = Column(
         DateTime(timezone=True)
+    )
+
+    last_activity_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["business_id", "customer_id"],
+            ["customers.business_id", "customers.id"],
+            name="fk_conversation_sessions_business_customer",
+        ),
+        UniqueConstraint(
+            "business_id",
+            "channel",
+            "access_token_hash",
+            name="uq_conversation_sessions_access_token",
+        ),
+        UniqueConstraint(
+            "business_id",
+            "channel",
+            "active_identity_hash",
+            name="uq_conversation_sessions_active_identity",
+        ),
+        Index(
+            "ix_conversation_sessions_business_status",
+            "business_id",
+            "status",
+        ),
+        Index(
+            "ix_conversation_sessions_channel_identity",
+            "business_id",
+            "channel",
+            "channel_identity_hash",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'closed', 'expired')",
+            name="ck_conversation_sessions_status",
+        ),
+        CheckConstraint(
+            "status = 'active' OR "
+            "(access_token_hash IS NULL AND active_identity_hash IS NULL)",
+            name="ck_conversation_sessions_closed_credentials_cleared",
+        ),
     )
