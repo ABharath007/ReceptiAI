@@ -7,6 +7,8 @@ from app.models.resource_availability import ResourceAvailability
 from app.models.appointment import Appointment
 from app.models.resource_leave import ResourceLeave
 from app.models.service import Service
+from app.models.resource import Resource
+from app.models.resource_service import ResourceService
 
 
 def get_available_slots(
@@ -16,8 +18,20 @@ def get_available_slots(
     service_id: int | None = None,
     duration_minutes: int | None = None,
     exclude_appointment_id: int | None = None,
+    business_id: int | None = None,
 ):
     """Return available start times for a service on a specific date."""
+
+    # The optional form remains for existing internal/admin callers; public
+    # AI tools always supply trusted context and receive strict validation.
+    if business_id is not None:
+        resource = db.query(Resource).filter(
+            Resource.id == resource_id,
+            Resource.business_id == business_id,
+            Resource.is_active == True,
+        ).first()
+        if resource is None:
+            raise HTTPException(status_code=404, detail="Resource not found")
 
     if service_id is not None:
         service = (
@@ -25,6 +39,7 @@ def get_available_slots(
             .filter(
                 Service.id == service_id,
                 Service.is_active == True,
+                *([Service.business_id == business_id] if business_id is not None else []),
             )
             .first()
         )
@@ -38,6 +53,11 @@ def get_available_slots(
         service_duration = timedelta(
             minutes=service.duration_minutes
         )
+        if business_id is not None and not db.query(ResourceService.id).filter(
+            ResourceService.resource_id == resource_id,
+            ResourceService.service_id == service_id,
+        ).first():
+            raise HTTPException(status_code=409, detail="Resource does not provide this service")
 
     elif duration_minutes is not None:
         if duration_minutes <= 0:
@@ -101,6 +121,8 @@ def get_available_slots(
             Appointment.status == "BOOKED",
         )
     )
+    if business_id is not None:
+        appointments_query = appointments_query.filter(Appointment.business_id == business_id)
 
     if exclude_appointment_id is not None:
         appointments_query = appointments_query.filter(
@@ -156,6 +178,7 @@ def get_available_days(
     end_date,
     preferred_time=None,
     excluded_weekdays: list[int] | None = None,
+    business_id: int | None = None,
 ):
     """Return dates and available slots within a date range."""
 
@@ -181,6 +204,7 @@ def get_available_days(
             resource_id=resource_id,
             service_id=service_id,
             appointment_date=current_date,
+            business_id=business_id,
         )
 
         if preferred_time is not None:

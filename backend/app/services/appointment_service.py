@@ -177,6 +177,7 @@ def reschedule_customer_appointment(
         appointment_date=new_date,
         duration_minutes=duration_minutes,
         exclude_appointment_id=appointment.id,
+        business_id=business_id,
     )
 
     if new_start_time not in available_slots:

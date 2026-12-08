@@ -11,5 +11,7 @@ class AgentContext:
 
     customer_id: Optional[int] = None
     customer_phone: Optional[str] = None
+    customer_verified: bool = False
+    verified_phone_hash: Optional[str] = None
 
     session_id: Optional[int] = None

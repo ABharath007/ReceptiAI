@@ -58,7 +58,8 @@ def create_ticket(
             db.query(Appointment)
             .filter(
                 Appointment.id == appointment_id,
-                Appointment.business_id == business_id
+                Appointment.business_id == business_id,
+                Appointment.customer_id == customer_id,
             )
             .first()
         )

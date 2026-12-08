@@ -17,16 +17,12 @@ from app.ai.tools import (
     find_resources_by_service,
     find_services_by_resource,
     find_resource_by_name,
-    find_customer_by_phone,
     find_service_by_name,
     create_customer,
     list_my_appointments,
     cancel_my_appointment,
     reschedule_my_appointment,
     raise_ticket,
-    close_ticket,
-    list_open_tickets
-    
 )
 
 load_dotenv()
@@ -45,11 +41,8 @@ tools = [
     find_services_by_resource,
     find_resource_by_name,
     find_service_by_name,
-    find_customer_by_phone,
     create_customer,
     raise_ticket,
-    close_ticket,
-    list_open_tickets,
     list_my_appointments,
     cancel_my_appointment,
     reschedule_my_appointment,
@@ -58,22 +51,12 @@ tools = [
 llm_with_tools = llm.bind_tools(tools)
 
 def chatbot(state: ReceptionState):
-    print("Entered chatbot")
-    print(state)
     messages = [
         SystemMessage(content=SYSTEM_PROMPT),
         *state["messages"]
     ]
 
-    print("Calling LLM")
-
     response = llm_with_tools.invoke(messages)
-
-    print("Response:")
-    print(response)
-
-    print("Tool calls:")
-    print(response.tool_calls)
 
     return {
         "messages": [response]

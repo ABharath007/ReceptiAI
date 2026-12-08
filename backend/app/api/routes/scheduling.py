@@ -23,7 +23,12 @@ def available_slots(
     if not resource:
         raise HTTPException(status_code=404, detail="Resource not found")
     assert_business_access(db, user_id=current_user.id, business_id=resource.business_id)
-    slots = get_available_slots(db=db, resource_id=resource_id, appointment_date=appointment_date)
+    slots = get_available_slots(
+        db=db,
+        business_id=resource.business_id,
+        resource_id=resource_id,
+        appointment_date=appointment_date,
+    )
     if not slots:
         raise HTTPException(
             status_code=404,

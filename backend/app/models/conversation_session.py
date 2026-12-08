@@ -65,6 +65,8 @@ class ConversationSession(Base):
     )
 
     expires_at = Column(DateTime(timezone=True), nullable=True)
+    customer_verified_at = Column(DateTime(timezone=True), nullable=True)
+    verified_phone_hash = Column(String(64), nullable=True)
 
     __table_args__ = (
         ForeignKeyConstraint(

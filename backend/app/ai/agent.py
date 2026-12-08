@@ -59,8 +59,11 @@ def invoke_agent(
     context = AgentContext(
         db=db,
         business_id=business_id,
-        customer_id=session.customer_id if session else None,
-        session_id=session.id if session else None
+        customer_id=(session.customer_id if session and session.customer_verified_at else None),
+        customer_phone=None,
+        customer_verified=bool(session and session.customer_verified_at and session.verified_phone_hash),
+        verified_phone_hash=(session.verified_phone_hash if session and session.customer_verified_at else None),
+        session_id=session.id if session else None,
     )
 
     context_token = set_context(context)
@@ -121,22 +124,11 @@ def invoke_agent(
             "response": None
         }
 
-        print("Agent context created:")
-        print(context)
-
-        print("Conversation history:")
-        print(history)
-
-        print("Before graph")
-
         # -----------------------------------------------------
         # Run LangGraph
         # -----------------------------------------------------
 
         result = reception_graph.invoke(state)
-
-        print("After graph")
-        print(result)
 
         # -----------------------------------------------------
         # Get final AI response

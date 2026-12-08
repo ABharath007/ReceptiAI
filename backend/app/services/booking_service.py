@@ -108,6 +108,7 @@ def create_booking(
         resource_id=resource_id,
         service_id=service_id,
         appointment_date=appointment_date,
+        business_id=business_id,
     )
 
     if start_time not in available_slots:

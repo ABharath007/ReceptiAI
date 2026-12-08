@@ -56,6 +56,7 @@ def get_resources_by_service(
         )
         .filter(
             Resource.business_id == business_id,
+            Resource.is_active == True,
             ResourceService.service_id == service_id
         )
         .all()
@@ -94,7 +95,8 @@ def get_services_by_resource(
         )
         .filter(
             ResourceService.resource_id == resource_id,
-            Service.business_id == business_id
+            Service.business_id == business_id,
+            Service.is_active == True,
         )
         .all()
     )
@@ -113,6 +115,7 @@ def get_resource_by_name(
         db.query(Resource)
         .filter(
             Resource.business_id == business_id,
+            Resource.is_active == True,
             Resource.name.ilike(f"%{resource_name}%")
         )
         .first()

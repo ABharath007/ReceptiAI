@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 from datetime import time
 import logging
 
@@ -35,10 +36,7 @@ from app.services.resource_service import (
     get_resource_by_name,
 )
 
-from app.services.customer_service import (
-    get_customer_by_phone,
-    create_customer_if_not_exists,
-)
+from app.services.customer_service import create_or_attach_verified_customer
 
 from app.services.appointment_service import (
     get_customer_appointments,
@@ -51,9 +49,30 @@ from app.services.ticket_service import (
     close_ticket as close_ticket_service,
     get_open_tickets,
 )
+from app.services.customer_verification_service import normalize_phone, verified_phone_digest
 
 
 logger = logging.getLogger(__name__)
+
+
+def _verified_customer(context) -> bool:
+    if not (
+        context.customer_verified
+        and context.customer_id is not None
+        and context.verified_phone_hash
+        and context.session_id is not None
+    ):
+        return False
+    from app.models.conversation_session import ConversationSession
+    return context.db.query(ConversationSession.id).filter(
+        ConversationSession.id == context.session_id,
+        ConversationSession.business_id == context.business_id,
+        ConversationSession.customer_id == context.customer_id,
+        ConversationSession.status == "active",
+        ConversationSession.customer_verified_at.is_not(None),
+        ConversationSession.verified_phone_hash == context.verified_phone_hash,
+        ConversationSession.expires_at > datetime.now(timezone.utc),
+    ).first() is not None
 
 
 # ============================================================
@@ -74,9 +93,7 @@ def _handle_tool_error(context, exc: Exception):
     if isinstance(exc, SQLAlchemyError):
         context.db.rollback()
 
-        logger.exception(
-            "Database error while executing AI tool"
-        )
+        logger.error("Database error while executing AI tool (%s)", type(exc).__name__)
 
         return tool_failure(
             message="A database error occurred while processing the request."
@@ -84,9 +101,7 @@ def _handle_tool_error(context, exc: Exception):
 
     context.db.rollback()
 
-    logger.exception(
-        "Unexpected error while executing AI tool"
-    )
+    logger.error("Unexpected error while executing AI tool (%s)", type(exc).__name__)
 
     return tool_failure(
         message="An unexpected error occurred while processing the request."
@@ -107,10 +122,6 @@ def search_business_knowledge(query: str):
     """
 
     context = get_context()
-
-    print("Searching knowledge")
-    print("Business ID:", context.business_id)
-    print("Query:", query)
 
     try:
         results = search_knowledge(
@@ -168,14 +179,10 @@ def find_available_slots(
         message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
         return tool_failure(message=message)
 
-    print("Finding available slots")
-    print("Business ID:", context.business_id)
-    print("Resource ID:", resource_id)
-    print("Date:", appointment_date)
-
     try:
         slots = get_available_slots(
             db=context.db,
+            business_id=context.business_id,
             resource_id=resource_id,
             service_id=service_id,
             appointment_date=appointment_date,
@@ -231,13 +238,6 @@ def find_available_days(
 
     context = get_context()
 
-    print("Finding available days")
-    print("Business ID:", context.business_id)
-    print("Resource ID:", resource_id)
-    print("Service ID:", service_id)
-    print("Date request:", date_request)
-    print("Preferred time:", preferred_time)
-
     try:
         start_date, end_date, excluded_weekdays = resolve_date_range(
             date_request,
@@ -259,6 +259,7 @@ def find_available_days(
 
         available_days = get_available_days(
             db=context.db,
+            business_id=context.business_id,
             resource_id=resource_id,
             service_id=service_id,
             start_date=start_date,
@@ -420,9 +421,9 @@ def book_appointment(
 
     context = get_context()
 
-    if context.customer_id is None:
+    if not _verified_customer(context):
         return tool_failure(
-            message="The customer has not been identified yet."
+            message="Customer verification is required for this operation."
         )
 
     try:
@@ -443,13 +444,6 @@ def book_appointment(
                 "start_time": start_time
             }
         )
-
-    print("Booking appointment")
-    print("Business ID:", context.business_id)
-    print("Customer ID:", context.customer_id)
-    print("Resource ID:", resource_id)
-    print("Date:", appointment_date)
-    print("Start:", parsed_start_time)
 
     try:
         appointment = create_booking(
@@ -485,10 +479,6 @@ def find_resources_by_service(
     """
 
     context = get_context()
-
-    print("Finding resources for service")
-    print("Business ID:", context.business_id)
-    print("Service ID:", service_id)
 
     try:
         resources = get_resources_by_service(
@@ -530,10 +520,6 @@ def find_services_by_resource(
     """
 
     context = get_context()
-
-    print("Finding services for resource")
-    print("Business ID:", context.business_id)
-    print("Resource ID:", resource_id)
 
     try:
         services = get_services_by_resource(
@@ -580,10 +566,6 @@ def find_resource_by_name(
 
     context = get_context()
 
-    print("Finding resource")
-    print("Business ID:", context.business_id)
-    print("Resource name:", resource_name)
-
     try:
         resource = get_resource_by_name(
             db=context.db,
@@ -615,10 +597,6 @@ def find_service_by_name(
 
     context = get_context()
 
-    print("Finding service")
-    print("Business ID:", context.business_id)
-    print("Service name:", service_name)
-
     try:
         service = get_service_by_name(
             db=context.db,
@@ -649,43 +627,13 @@ def find_customer_by_phone(
     phone: str,
 ):
     """
-    Find a customer using their phone number for the current business.
-
-    If the customer does not exist, the tool returns a structured
-    response instead of returning None.
+    Phone lookup is not proof of identity. This public tool is intentionally
+    non-enumerating; customer identity is established only by OTP verification.
     """
 
     context = get_context()
 
-    print("Finding customer")
-    print("Business ID:", context.business_id)
-    print("Phone:", phone)
-
-    try:
-        customer = get_customer_by_phone(
-            db=context.db,
-            business_id=context.business_id,
-            phone=phone,
-        )
-
-        if customer is None:
-            return tool_failure(
-                message="No customer was found with that phone number.",
-                data=None,
-            )
-
-        context.customer_id = customer.id
-        context.customer_phone = phone
-
-        print("Customer found:", customer.id)
-
-        return tool_success(
-            message="Customer found.",
-            data=serialize_customer(customer),
-        )
-
-    except Exception as exc:
-        return _handle_tool_error(context, exc)
+    return tool_failure(message="Customer verification is required.")
 
 
 @tool
@@ -701,27 +649,30 @@ def create_customer(
 
     context = get_context()
 
-    print("Creating/finding customer")
-    print("Business ID:", context.business_id)
-    print("Phone:", phone)
+    try:
+        normalized_phone = normalize_phone(phone)
+        expected_phone_hash = verified_phone_digest(context.business_id, "web", phone)
+    except HTTPException as exc:
+        return tool_failure(message=str(exc.detail))
+    if not context.customer_verified or context.session_id is None or context.verified_phone_hash != expected_phone_hash:
+        return tool_failure(message="Customer verification is required before customer details can be saved.")
 
     try:
-        customer = create_customer_if_not_exists(
+        customer = create_or_attach_verified_customer(
             db=context.db,
             business_id=context.business_id,
+            session_id=context.session_id,
             name=name,
-            phone=phone,
+            phone=normalized_phone,
             email=email,
+            verified_phone_hash=context.verified_phone_hash,
         )
 
         context.customer_id = customer.id
-        context.customer_phone = phone
-
-        print("Customer ID:", customer.id)
+        context.customer_phone = normalized_phone
 
         return tool_success(
-            message="Customer is ready for the appointment.",
-            data=serialize_customer(customer),
+            message="Customer profile is ready for the requested operation.",
         )
 
     except Exception as exc:
@@ -739,14 +690,10 @@ def list_my_appointments():
 
     context = get_context()
 
-    if context.customer_id is None:
+    if not _verified_customer(context):
         return tool_failure(
-            message="The customer has not been identified yet."
+            message="Customer verification is required for this operation."
         )
-
-    print("Getting customer appointments")
-    print("Business ID:", context.business_id)
-    print("Customer ID:", context.customer_id)
 
     try:
         appointments = get_customer_appointments(
@@ -787,15 +734,10 @@ def cancel_my_appointment(
 
     context = get_context()
 
-    if context.customer_id is None:
+    if not _verified_customer(context):
         return tool_failure(
-            message="The customer has not been identified yet."
+            message="Customer verification is required for this operation."
         )
-
-    print("Cancelling appointment")
-    print("Business ID:", context.business_id)
-    print("Customer ID:", context.customer_id)
-    print("Appointment ID:", appointment_id)
 
     try:
         appointment = cancel_customer_appointment(
@@ -829,9 +771,9 @@ def reschedule_my_appointment(
 
     context = get_context()
 
-    if context.customer_id is None:
+    if not _verified_customer(context):
         return tool_failure(
-            message="The customer has not been identified yet."
+            message="Customer verification is required for this operation."
         )
 
     try:
@@ -854,13 +796,6 @@ def reschedule_my_appointment(
                 "new_start_time": new_start_time
             }
         )
-
-    print("Rescheduling appointment")
-    print("Business ID:", context.business_id)
-    print("Customer ID:", context.customer_id)
-    print("Appointment ID:", appointment_id)
-    print("New date:", new_date)
-    print("New start time:", parsed_start_time)
 
     try:
         appointment = reschedule_customer_appointment(
@@ -901,14 +836,10 @@ def raise_ticket(
 
     context = get_context()
 
-    if context.customer_id is None:
+    if not _verified_customer(context):
         return tool_failure(
-            message="The customer has not been identified yet."
+            message="Customer verification is required for this operation."
         )
-
-    print("Creating ticket")
-    print("Business ID:", context.business_id)
-    print("Customer ID:", context.customer_id)
 
     try:
         ticket = create_ticket(
@@ -940,10 +871,6 @@ def close_ticket(
 
     context = get_context()
 
-    print("Closing ticket")
-    print("Business ID:", context.business_id)
-    print("Ticket ID:", ticket_id)
-
     try:
         ticket = close_ticket_service(
             db=context.db,
@@ -967,9 +894,6 @@ def list_open_tickets():
     """
 
     context = get_context()
-
-    print("Getting open tickets")
-    print("Business ID:", context.business_id)
 
     try:
         tickets = get_open_tickets(

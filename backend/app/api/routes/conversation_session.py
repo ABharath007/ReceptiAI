@@ -148,6 +148,9 @@ def update_conversation_session(
     conversation.business_id = session_data.business_id
     conversation.customer_id = session_data.customer_id
     conversation.ended_at = session_data.ended_at
+    # Administrative reassignment must not transfer a visitor's OTP proof.
+    conversation.customer_verified_at = None
+    conversation.verified_phone_hash = None
 
     db.commit()
     db.refresh(conversation)

@@ -5,6 +5,7 @@ from sqlalchemy import (
     ForeignKey,
     DateTime,
     UniqueConstraint,
+    Index,
 )
 from sqlalchemy.sql import func
 
@@ -42,4 +43,5 @@ class Customer(Base):
             "id",
             name="uq_customers_business_id_id",
         ),
+        Index("uq_customers_business_phone", "business_id", "phone", unique=True),
     )
