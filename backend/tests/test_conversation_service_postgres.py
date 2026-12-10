@@ -25,10 +25,12 @@ from app.models.customer import Customer
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_summary import ConversationSummary
+from app.models.customer_memory import CustomerMemory
 from app.models.customer_verification_challenge import CustomerVerificationChallenge
 from app.models.customer_verification_rate_limit import CustomerVerificationRateLimit
 from app.models.customer_verification_transaction import CustomerVerificationTransaction
 from app.services.conversation_service import (
+    WEBSITE_CHANNEL,
     append_conversation_event,
     attach_customer_to_conversation,
     close_conversation_session,
@@ -44,6 +46,10 @@ from app.services.customer_verification_service import (
 from app.services.customer_verification_widget_service import (
     complete_widget_verification,
     start_widget_verification,
+)
+from app.services.customer_memory_service import (
+    get_customer_memory,
+    upsert_customer_memory,
 )
 from tests.conversation_test_utils import as_utc
 
@@ -123,6 +129,7 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     ConversationSession.__table__,
                     ConversationMessage.__table__,
                     ConversationSummary.__table__,
+                    CustomerMemory.__table__,
                     CustomerVerificationChallenge.__table__,
                     CustomerVerificationRateLimit.__table__,
                     CustomerVerificationTransaction.__table__,
@@ -138,6 +145,7 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     "conversation_sessions",
                     "conversation_messages",
                     "conversation_summaries",
+                    "customer_memories",
                     "customer_verification_challenges",
                     "customer_verification_rate_limits",
                     "customer_verification_transactions",
@@ -483,6 +491,43 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                 .select_from(ConversationSession)
                 .where(
                     ConversationSession.business_id == self.business_id,
+                    ConversationSession.channel_identity_hash.is_not(None),
+                    ConversationSession.status == "active",
+                )
+            )
+        self.assertEqual(active_count, 1)
+
+    def test_postgres_concurrent_website_identity_creates_one_active_session(self):
+        barrier = threading.Barrier(2)
+        identity = f"{self.namespace}-racing-website-browser"
+
+        def create_one(_):
+            with Session(self.engine) as db:
+                barrier.wait(timeout=10)
+                try:
+                    session, _credential = create_conversation_session(
+                        db,
+                        self.business_id,
+                        expires_in=self.ttl,
+                        channel=WEBSITE_CHANNEL,
+                        channel_identity=identity,
+                        now=self.now,
+                    )
+                    return "created", session.id
+                except HTTPException as exc:
+                    return "rejected", exc.status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(create_one, range(2)))
+        self.assertEqual(sum(status == "created" for status, _ in outcomes), 1)
+        self.assertEqual(sum(outcome == ("rejected", 409) for outcome in outcomes), 1)
+        with Session(self.engine) as db:
+            active_count = db.scalar(
+                select(func.count())
+                .select_from(ConversationSession)
+                .where(
+                    ConversationSession.business_id == self.business_id,
+                    ConversationSession.channel == WEBSITE_CHANNEL,
                     ConversationSession.channel_identity_hash.is_not(None),
                     ConversationSession.status == "active",
                 )
@@ -837,6 +882,60 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(sum(row.status == "pending" for row in rows), 1)
         self.assertEqual(sum(row.status == "superseded" for row in rows), 1)
+
+    def test_postgres_customer_memory_is_tenant_scoped_and_monotonic(self):
+        barrier = threading.Barrier(2)
+
+        def create_memory(summary):
+            with Session(self.engine) as db:
+                barrier.wait(timeout=10)
+                return upsert_customer_memory(
+                    db,
+                    business_id=self.business_id,
+                    customer_id=self.customer_id,
+                    summary=summary,
+                    preferences={"contact": "email"},
+                    through_sequence_no=5,
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            memories = list(
+                pool.map(create_memory, ("First memory.", "Second memory."))
+            )
+
+        with Session(self.engine) as db:
+            stored = get_customer_memory(
+                db,
+                business_id=self.business_id,
+                customer_id=self.customer_id,
+            )
+            cross_business = get_customer_memory(
+                db,
+                business_id=self.other_business_id,
+                customer_id=self.customer_id,
+            )
+            count = db.scalar(
+                select(func.count()).select_from(CustomerMemory).where(
+                    CustomerMemory.business_id == self.business_id,
+                    CustomerMemory.customer_id == self.customer_id,
+                )
+            )
+            stale = upsert_customer_memory(
+                db,
+                business_id=self.business_id,
+                customer_id=self.customer_id,
+                summary="Stale memory.",
+                preferences={},
+                through_sequence_no=4,
+                expected_version=stored.version,
+            )
+
+        self.assertEqual(count, 1)
+        self.assertIsNotNone(memories[0])
+        self.assertIsNotNone(memories[1])
+        self.assertIsNone(cross_business)
+        self.assertEqual(stale.version, stored.version)
+        self.assertEqual(stale.through_sequence_no, 5)
 
 
 if __name__ == "__main__":

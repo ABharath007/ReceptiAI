@@ -388,7 +388,7 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
     def tearDown(self):
         self.engine.dispose()
 
-    def test_invoke_agent_uses_codec_and_leaves_system_prompt_to_graph(self):
+    def test_orchestrator_uses_codec_and_leaves_system_prompt_to_graph(self):
         class FakeGraph:
             def __init__(self):
                 self.state = None
@@ -422,11 +422,17 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
                 agent_module = importlib.import_module("app.ai.agent")
             try:
                 with Session(self.engine) as db:
-                    result = agent_module.invoke_agent(
-                        "Current question",
+                    from app.services.conversation_orchestrator import (
+                        orchestrate_conversation,
+                    )
+
+                    session = db.get(ConversationSession, 1)
+                    result = orchestrate_conversation(
+                        db,
                         business_id=1,
-                        db=db,
-                        session_id=1,
+                        channel="web",
+                        session=session,
+                        message="Current question",
                     )
 
                     messages = fake_graph.state["messages"]
@@ -444,7 +450,7 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
                     self.assertFalse(
                         any(isinstance(message, SystemMessage) for message in messages)
                     )
-                    self.assertEqual(result["response"], "Mocked answer")
+                    self.assertEqual(result.response, "Mocked answer")
 
                     persisted = db.scalars(
                         select(ConversationMessage)

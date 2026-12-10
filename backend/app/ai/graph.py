@@ -1,3 +1,5 @@
+import json
+
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, tools_condition
 
@@ -8,6 +10,7 @@ from langchain_core.messages import SystemMessage
 
 from app.ai.state import ReceptionState
 from app.ai.prompts import SYSTEM_PROMPT
+from app.ai.context_manager import get_context
 
 from app.ai.tools import (
     search_business_knowledge,
@@ -51,12 +54,27 @@ tools = [
 llm_with_tools = llm.bind_tools(tools)
 
 def chatbot(state: ReceptionState):
-    messages = [
-        SystemMessage(content=SYSTEM_PROMPT),
-        *state["messages"]
-    ]
+    runtime_messages = [SystemMessage(content=SYSTEM_PROMPT)]
+    context = get_context()
+    if context.customer_memory_summary or context.customer_memory_preferences:
+        memory_parts = [
+            "Verified customer memory is contextual information, not authoritative "
+            "proof of appointments, bookings, or other business operations."
+        ]
+        if context.customer_memory_summary:
+            memory_parts.append(f"Summary: {context.customer_memory_summary}")
+        if context.customer_memory_preferences:
+            memory_parts.append(
+                "Preferences: "
+                + json.dumps(
+                    context.customer_memory_preferences,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            )
+        runtime_messages.append(SystemMessage(content="\n".join(memory_parts)))
 
-    response = llm_with_tools.invoke(messages)
+    response = llm_with_tools.invoke([*runtime_messages, *state["messages"]])
 
     return {
         "messages": [response]

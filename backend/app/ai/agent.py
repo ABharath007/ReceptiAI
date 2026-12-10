@@ -1,164 +1,25 @@
-from langchain_core.messages import HumanMessage, AIMessage
-from sqlalchemy.orm import Session
+from dataclasses import dataclass
+
+from langchain_core.messages import BaseMessage
 
 from app.ai.graph import reception_graph
-from app.ai.context import AgentContext
-from app.ai.context_manager import set_context, reset_context
-from app.ai.history_codec import decode_history, encode_messages
-
-from app.models.conversation_session import ConversationSession
-from app.models.conversation_message import ConversationMessage
-
-from app.services.conversation_service import (
-    append_conversation_event,
-    create_session,
-)
+from app.ai.state import ReceptionState
 
 
-def invoke_agent(
-    message: str,
-    business_id: int,
-    db: Session,
-    session_id: int | None = None
-):
-    session = None
-    history = []
+@dataclass(frozen=True)
+class AgentExecutionResult:
+    response: str
+    messages: tuple[BaseMessage, ...]
 
-    # ---------------------------------------------------------
-    # Load existing conversation session and history
-    # ---------------------------------------------------------
 
-    if session_id:
+def invoke_agent(state: ReceptionState) -> AgentExecutionResult:
+    result = reception_graph.invoke(state)
+    messages = result.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise RuntimeError("The conversation graph returned no messages.")
 
-        session = (
-            db.query(ConversationSession)
-            .filter(
-                ConversationSession.id == session_id,
-                ConversationSession.business_id == business_id
-            )
-            .first()
-        )
+    response = messages[-1].content
+    if not isinstance(response, str):
+        raise TypeError("The conversation graph returned a non-text response.")
 
-        if not session:
-            raise ValueError("Conversation session not found")
-
-        history = (
-            db.query(ConversationMessage)
-            .filter(
-                ConversationMessage.session_id == session_id
-            )
-            .all()
-        )
-
-    # ---------------------------------------------------------
-    # Create agent context
-    # ---------------------------------------------------------
-
-    context = AgentContext(
-        db=db,
-        business_id=business_id,
-        customer_id=(session.customer_id if session and session.customer_verified_at else None),
-        customer_phone=None,
-        customer_verified=bool(session and session.customer_verified_at and session.verified_phone_hash),
-        verified_phone_hash=(session.verified_phone_hash if session and session.customer_verified_at else None),
-        session_id=session.id if session else None,
-    )
-
-    context_token = set_context(context)
-
-    try:
-
-        # -----------------------------------------------------
-        # Convert database conversation history into
-        # LangChain messages
-        # -----------------------------------------------------
-
-        messages = decode_history(history)
-
-        # -----------------------------------------------------
-        # Add current user message
-        # -----------------------------------------------------
-
-        messages.append(
-            HumanMessage(
-                content=message
-            )
-        )
-
-        # -----------------------------------------------------
-        # Create graph state
-        # -----------------------------------------------------
-
-        state = {
-            "messages": messages,
-            "business_id": business_id,
-            "customer_id": context.customer_id,
-            "customer_phone": context.customer_phone,
-            "intent": None,
-            "resource_id": None,
-            "service_id": None,
-            "appointment_date": None,
-            "available_slots": None,
-            "ticket_id": None,
-            "session_id": context.session_id,
-            "response": None
-        }
-
-        # -----------------------------------------------------
-        # Run LangGraph
-        # -----------------------------------------------------
-
-        result = reception_graph.invoke(state)
-
-        # -----------------------------------------------------
-        # Get final AI response
-        # -----------------------------------------------------
-
-        response = result["messages"][-1].content
-
-        # -----------------------------------------------------
-        # Create a new session if this is the first message
-        # and the customer was identified during the agent run
-        # -----------------------------------------------------
-
-        if (
-            context.session_id is None
-            and context.customer_id is not None
-        ):
-
-            session = create_session(
-                db=db,
-                business_id=business_id,
-                customer_id=context.customer_id
-            )
-
-            context.session_id = session.id
-
-        # -----------------------------------------------------
-        # Save current conversation messages
-        # -----------------------------------------------------
-
-        if context.session_id is not None:
-            for event in encode_messages(
-                [HumanMessage(content=message), AIMessage(content=response)]
-            ):
-                append_conversation_event(
-                    db,
-                    business_id=business_id,
-                    session_id=context.session_id,
-                    **event,
-                )
-
-        # -----------------------------------------------------
-        # Return response + session ID
-        # -----------------------------------------------------
-
-        return {
-            "response": response,
-            "session_id": context.session_id
-        }
-
-    finally:
-
-        # Always clear ContextVar
-        reset_context(context_token)
+    return AgentExecutionResult(response=response, messages=tuple(messages))

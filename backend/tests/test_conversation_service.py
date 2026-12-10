@@ -157,11 +157,16 @@ class ConversationServiceTests(unittest.TestCase):
                 business_id=1,
                 channel="web",
                 credential=credential,
+                expires_in=timedelta(hours=24),
                 now=resumed_at,
             )
             self.assertEqual(resumed.id, session.id)
             self.assertEqual(
                 as_utc(resumed.last_activity_at), resumed_at
+            )
+            self.assertEqual(
+                as_utc(resumed.expires_at),
+                resumed_at + timedelta(hours=24),
             )
 
             with self.assertRaises(HTTPException) as wrong_business:
@@ -184,6 +189,27 @@ class ConversationServiceTests(unittest.TestCase):
                 )
             self.assertEqual(invalid.exception.status_code, 404)
             self.assertNotIn(credential, invalid.exception.detail)
+
+    def test_website_channel_uses_independent_browser_and_session_credentials(self):
+        identity = "server-issued-browser-identity"
+        with Session(self.engine) as db:
+            session, credential = create_conversation_session(
+                db,
+                1,
+                expires_in=self.ttl,
+                channel="website",
+                channel_identity=identity,
+                now=self.now,
+            )
+
+        identity_hash = hashlib.sha256(
+            f"receptiai-conversation-identity\0{1}\0website\0{identity}".encode()
+        ).hexdigest()
+        credential_hash = hashlib.sha256(credential.encode("ascii")).hexdigest()
+        self.assertEqual(session.channel, "website")
+        self.assertEqual(session.channel_identity_hash, identity_hash)
+        self.assertEqual(session.access_token_hash, credential_hash)
+        self.assertNotEqual(session.channel_identity_hash, session.access_token_hash)
 
     def test_expired_credential_is_marked_expired_and_cannot_resume_or_append(self):
         session, credential = self.create()

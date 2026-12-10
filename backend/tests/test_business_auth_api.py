@@ -1,6 +1,7 @@
 import os
 import unittest
 from datetime import date, time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi import FastAPI
@@ -67,7 +68,11 @@ class BusinessAuthApiTests(unittest.TestCase):
         self.client = TestClient(self.app)
         self.jwt_env = patch.dict(
             os.environ,
-            {"JWT_SECRET_KEY": "api-test-jwt-key-with-strong-varied-characters-7391"},
+            {
+                "JWT_SECRET_KEY": "api-test-jwt-key-with-strong-varied-characters-7391",
+                "CONVERSATION_COOKIE_SECURE": "false",
+                "FRONTEND_ALLOWED_ORIGINS": "http://testserver",
+            },
         )
         self.jwt_env.start()
 
@@ -258,7 +263,9 @@ class BusinessAuthApiTests(unittest.TestCase):
             private_session_id = private_session.id
 
         # A second visitor cannot submit a guessable same-tenant database ID.
-        with patch("app.api.routes.chat.invoke_agent") as invoke_agent:
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation"
+        ) as orchestrator:
             denied = self.client.post(
                 "/chat/",
                 json={
@@ -266,19 +273,34 @@ class BusinessAuthApiTests(unittest.TestCase):
                     "message": "Continue",
                     "session_id": private_session_id,
                 },
+                headers={"Origin": "http://testserver"},
             )
             self.assertEqual(denied.status_code, 422)
-            invoke_agent.assert_not_called()
+            orchestrator.assert_not_called()
 
-            invoke_agent.return_value = {"response": "Hello", "session_id": 1}
+            orchestrator.return_value = SimpleNamespace(response="Hello")
             response = self.client.post(
                 "/chat/",
                 json={"business_slug": slug, "message": "Hello"},
+                headers={"Origin": "http://testserver"},
             )
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(response.json(), {"response": "Hello"})
-            invoke_agent.assert_called_once()
-            self.assertNotIn("session_id", invoke_agent.call_args.kwargs)
+            orchestrator.assert_called_once()
+            self.assertIn("session", orchestrator.call_args.kwargs)
+
+            anonymous_session_id = orchestrator.call_args.kwargs["session"].id
+            listed_sessions = self.client.get(
+                "/conversation-sessions/",
+                headers=owner_headers,
+            )
+            self.assertEqual(listed_sessions.status_code, 200, listed_sessions.text)
+            anonymous_session = next(
+                item
+                for item in listed_sessions.json()
+                if item["id"] == anonymous_session_id
+            )
+            self.assertIsNone(anonymous_session["customer_id"])
 
     def test_appointment_update_rejects_foreign_customer_and_resource(self):
         _, owner_headers = self._register_and_login("owner@example.com")

@@ -17,6 +17,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from app.config import get_conversation_settings
 from app.models.business import Business
 from app.models.customer import Customer
 from app.models.conversation_session import ConversationSession
@@ -25,7 +26,8 @@ from app.models.conversation_summary import ConversationSummary
 
 
 WEB_CHANNEL = "web"
-SUPPORTED_CHANNELS = {WEB_CHANNEL}
+WEBSITE_CHANNEL = "website"
+SUPPORTED_CHANNELS = {WEB_CHANNEL, WEBSITE_CHANNEL}
 EVENT_TYPE_ALIASES = {
     "user": "user_message",
     "user_message": "user_message",
@@ -210,13 +212,12 @@ def create_conversation_session(
     customer_id: int | None = None,
     now: datetime | None = None,
 ) -> tuple[ConversationSession, str]:
-    """Create an active web conversation and return its raw credential once.
+    """Create an active browser conversation and return its raw credential once.
 
     ``channel_identity`` is an optional stable identity supplied by trusted
     internal context. It is hashed with business/channel domain separation. If
     absent, the fresh credential itself supplies the unique web identity.
-    Callers must pass their configured TTL explicitly because this project has
-    no existing conversation expiry policy setting.
+    Callers must pass their configured TTL explicitly.
     """
     _validate_channel(channel)
     _validate_ttl(expires_in)
@@ -321,10 +322,17 @@ def resume_conversation_session(
     business_id: int,
     channel: str,
     credential: str,
+    expires_in: timedelta | None = None,
     now: datetime | None = None,
 ) -> ConversationSession:
-    """Validate a bearer credential scoped to one business and channel."""
+    """Validate a credential scoped to one business and channel, then slide expiry."""
     _validate_channel(channel)
+    inactivity_ttl = (
+        expires_in
+        if expires_in is not None
+        else get_conversation_settings().session_ttl
+    )
+    _validate_ttl(inactivity_ttl)
     instant = _utc_now(now)
     if not isinstance(credential, str) or not credential:
         raise HTTPException(status_code=404, detail="Conversation session not found.")
@@ -340,7 +348,10 @@ def resume_conversation_session(
                 ConversationSession.status == "active",
                 ConversationSession.expires_at > instant,
             )
-            .values(last_activity_at=instant)
+            .values(
+                last_activity_at=instant,
+                expires_at=instant + inactivity_ttl,
+            )
             .execution_options(synchronize_session=False)
         )
         if updated.rowcount == 1:
@@ -382,6 +393,33 @@ def resume_conversation_session(
     except Exception:
         db.rollback()
         raise
+
+
+def validate_conversation_session_for_turn(
+    db: Session,
+    *,
+    session_id: int,
+    business_id: int,
+    channel: str,
+    now: datetime | None = None,
+) -> ConversationSession:
+    """Revalidate trusted session context before loading or executing a turn."""
+    _validate_channel(channel)
+    instant = _utc_now(now)
+    session = _session_or_404(
+        db,
+        session_id=session_id,
+        business_id=business_id,
+    )
+    if session.channel != channel:
+        raise HTTPException(status_code=404, detail="Conversation session not found.")
+    if session.status != "active":
+        raise HTTPException(status_code=409, detail="Conversation session is not active.")
+
+    expires_at = _database_datetime_as_utc(session.expires_at)
+    if expires_at is None or expires_at <= instant:
+        raise HTTPException(status_code=410, detail="Conversation session has expired.")
+    return session
 
 
 def close_conversation_session(

@@ -67,6 +67,7 @@ def _verified_customer(context) -> bool:
     return context.db.query(ConversationSession.id).filter(
         ConversationSession.id == context.session_id,
         ConversationSession.business_id == context.business_id,
+        ConversationSession.channel == context.channel,
         ConversationSession.customer_id == context.customer_id,
         ConversationSession.status == "active",
         ConversationSession.customer_verified_at.is_not(None),
@@ -651,7 +652,11 @@ def create_customer(
 
     try:
         normalized_phone = normalize_phone(phone)
-        expected_phone_hash = verified_phone_digest(context.business_id, "web", phone)
+        expected_phone_hash = verified_phone_digest(
+            context.business_id,
+            context.channel,
+            phone,
+        )
     except HTTPException as exc:
         return tool_failure(message=str(exc.detail))
     if not context.customer_verified or context.session_id is None or context.verified_phone_hash != expected_phone_hash:

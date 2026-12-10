@@ -16,7 +16,7 @@ class ConversationSessionUpdate(BaseModel):
 class ConversationSessionResponse(BaseModel):
     id: int
     business_id: int
-    customer_id: int
+    customer_id: int | None
     started_at: datetime
     ended_at: datetime | None = None
 

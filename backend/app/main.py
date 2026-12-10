@@ -4,7 +4,9 @@ from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from app.auth.tokens import validate_jwt_configuration
+from app.config import get_conversation_settings
 from app.api.routes.business import router as business_router
 from app.api.routes.service import router as service_router
 from app.api.routes.resource import router as resource_router
@@ -33,6 +35,15 @@ app = FastAPI(
     title="ReceptiAI",
     version="1.0.0",
     lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(get_conversation_settings().allowed_origins),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
+    expose_headers=["X-CSRF-Token"],
 )
 
 

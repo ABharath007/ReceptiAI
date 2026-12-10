@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 class AgentContext:
     db: Session
     business_id: int
+    channel: str = "web"
 
     customer_id: Optional[int] = None
     customer_phone: Optional[str] = None
@@ -15,3 +16,5 @@ class AgentContext:
     verified_phone_hash: Optional[str] = None
 
     session_id: Optional[int] = None
+    customer_memory_summary: Optional[str] = None
+    customer_memory_preferences: Optional[dict[str, Any]] = None
