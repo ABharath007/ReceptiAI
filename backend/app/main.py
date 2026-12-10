@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from app.auth.tokens import validate_jwt_configuration
 from app.api.routes.business import router as business_router
 from app.api.routes.service import router as service_router
@@ -31,6 +34,37 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def sanitize_widget_validation_errors(
+    request: Request, exc: RequestValidationError
+):
+    """Avoid reflecting bearer-like widget material in validation responses."""
+    is_widget_verification = request.url.path.endswith("/widget/verify")
+    errors = []
+    for error in exc.errors():
+        item = dict(error)
+        if is_widget_verification:
+            item.pop("input", None)
+            item.pop("ctx", None)
+        else:
+            context = item.get("ctx")
+            if isinstance(context, dict):
+                safe_context = {
+                    key: value
+                    for key, value in context.items()
+                    if not isinstance(value, BaseException)
+                }
+                if safe_context:
+                    item["ctx"] = safe_context
+                else:
+                    item.pop("ctx", None)
+        errors.append(item)
+    return JSONResponse(
+        status_code=422,
+        content=jsonable_encoder({"detail": errors}),
+    )
 
 app.include_router(customer_router)
 app.include_router(service_router)

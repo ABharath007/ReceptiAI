@@ -86,6 +86,11 @@ class ConversationSession(Base):
             "active_identity_hash",
             name="uq_conversation_sessions_active_identity",
         ),
+        UniqueConstraint(
+            "business_id",
+            "id",
+            name="uq_conversation_sessions_business_id_id",
+        ),
         Index(
             "ix_conversation_sessions_business_status",
             "business_id",

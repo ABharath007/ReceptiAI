@@ -247,6 +247,7 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
             session.customer_id = 11
             session.customer_verified_at = self.now
             session.verified_phone_hash = verified_phone_digest(1, "web", "+15551234567", secret=TEST_SECRET)
+            session.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
             db.commit()
             context = AgentContext(
                 db=db,
@@ -271,6 +272,7 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
             session.customer_id = 11
             session.customer_verified_at = self.now
             session.verified_phone_hash = verified_phone_digest(1, "web", "+15551234567", secret=TEST_SECRET)
+            session.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
             db.commit()
             context = AgentContext(db=db, business_id=1, customer_id=11, session_id=61, customer_verified=True, verified_phone_hash=session.verified_phone_hash)
             token = set_context(context)
@@ -278,6 +280,7 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
                 for appointment_id in (72, 73):
                     result = cancel_my_appointment.invoke({"appointment_id": appointment_id})
                     self.assertFalse(result["success"])
+                    self.assertEqual(result["message"], "Appointment not found")
                 self.assertEqual(db.get(Appointment, 72).status, "BOOKED")
                 self.assertEqual(db.get(Appointment, 73).status, "BOOKED")
             finally:

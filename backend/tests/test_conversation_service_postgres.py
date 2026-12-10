@@ -27,6 +27,7 @@ from app.models.conversation_session import ConversationSession
 from app.models.conversation_summary import ConversationSummary
 from app.models.customer_verification_challenge import CustomerVerificationChallenge
 from app.models.customer_verification_rate_limit import CustomerVerificationRateLimit
+from app.models.customer_verification_transaction import CustomerVerificationTransaction
 from app.services.conversation_service import (
     append_conversation_event,
     attach_customer_to_conversation,
@@ -38,6 +39,11 @@ from app.services.customer_verification_service import (
     MockOtpDelivery,
     request_customer_otp,
     verify_customer_otp,
+    verified_phone_digest,
+)
+from app.services.customer_verification_widget_service import (
+    complete_widget_verification,
+    start_widget_verification,
 )
 from tests.conversation_test_utils import as_utc
 
@@ -119,6 +125,7 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     ConversationSummary.__table__,
                     CustomerVerificationChallenge.__table__,
                     CustomerVerificationRateLimit.__table__,
+                    CustomerVerificationTransaction.__table__,
                 ],
             )
             with cls.engine.connect() as connection:
@@ -133,6 +140,7 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     "conversation_summaries",
                     "customer_verification_challenges",
                     "customer_verification_rate_limits",
+                    "customer_verification_transactions",
                 }
                 if actual_tables != expected_tables:
                     raise RuntimeError(
@@ -522,6 +530,313 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
             outcomes = list(pool.map(verify_one, range(2)))
         self.assertEqual(outcomes.count("verified"), 1)
         self.assertEqual(outcomes.count("rejected"), 1)
+
+    def test_postgres_concurrent_widget_transactions_cannot_bind_different_phones(self):
+        conversation, _credential = self.create_session(identity=f"{self.namespace}-widget")
+        secret = "postgres-widget-test-secret-at-least-32-bytes"
+        phone_a = f"+1{int(self.namespace[:9], 16):010d}"
+        phone_b = f"+1{int(self.namespace[9:18], 16):010d}"
+        self.assertNotEqual(phone_a, phone_b)
+
+        with Session(self.engine) as db:
+            transaction_a, _ = start_widget_verification(
+                db,
+                business_id=self.business_id,
+                session_id=conversation.id,
+                channel="web",
+                phone=phone_a,
+                secret=secret,
+                client=object(),
+                now=self.now,
+            )
+
+        entered_a = threading.Event()
+        entered_b = threading.Event()
+        release_providers = threading.Event()
+
+        class BlockingClient:
+            def __init__(self, phone, entered):
+                self.phone = phone
+                self.entered = entered
+
+            def verify_access_token(self, _access_token):
+                self.entered.set()
+                if not release_providers.wait(timeout=15):
+                    raise RuntimeError("Mock provider release timed out")
+                return self.phone
+
+        def complete(transaction_id, client):
+            with Session(self.engine) as db:
+                try:
+                    complete_widget_verification(
+                        db,
+                        business_id=self.business_id,
+                        session_id=conversation.id,
+                        channel="web",
+                        transaction_id=transaction_id,
+                        access_token="mock-token",
+                        client=client,
+                        secret=secret,
+                        now=self.now + timedelta(seconds=1),
+                    )
+                    return "verified"
+                except HTTPException:
+                    return "rejected"
+
+        client_a = BlockingClient(phone_a, entered_a)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future_a = pool.submit(complete, transaction_a, client_a)
+            self.assertTrue(entered_a.wait(timeout=10))
+
+            # The first transaction has already been claimed as verifying, so
+            # a new start must leave it alone and create another pending txn.
+            with Session(self.engine) as db:
+                transaction_b, _ = start_widget_verification(
+                    db,
+                    business_id=self.business_id,
+                    session_id=conversation.id,
+                    channel="web",
+                    phone=phone_b,
+                    secret=secret,
+                    client=object(),
+                    now=self.now + timedelta(seconds=1),
+                )
+
+            client_b = BlockingClient(phone_b, entered_b)
+            future_b = pool.submit(complete, transaction_b, client_b)
+            self.assertTrue(entered_b.wait(timeout=10))
+            release_providers.set()
+            outcomes = [future_a.result(timeout=15), future_b.result(timeout=15)]
+
+        self.assertEqual(outcomes.count("verified"), 1)
+        self.assertEqual(outcomes.count("rejected"), 1)
+        with Session(self.engine) as db:
+            stored_session = db.get(ConversationSession, conversation.id)
+            self.assertIn(
+                stored_session.verified_phone_hash,
+                {
+                    verified_phone_digest(
+                        self.business_id, "web", phone_a, secret=secret
+                    ),
+                    verified_phone_digest(
+                        self.business_id, "web", phone_b, secret=secret
+                    ),
+                },
+            )
+            self.assertIsNotNone(stored_session.customer_verified_at)
+
+    def test_postgres_concurrent_widget_claims_call_provider_once(self):
+        conversation, _credential = self.create_session(identity=f"{self.namespace}-widget-replay")
+        secret = "postgres-widget-test-secret-at-least-32-bytes"
+        phone = f"+1{int(self.namespace[:9], 16):010d}"
+        with Session(self.engine) as db:
+            transaction_id, _ = start_widget_verification(
+                db,
+                business_id=self.business_id,
+                session_id=conversation.id,
+                channel="web",
+                phone=phone,
+                secret=secret,
+                client=object(),
+                now=self.now,
+            )
+
+        provider_entered = threading.Event()
+        release_provider = threading.Event()
+        provider_calls = []
+        calls_lock = threading.Lock()
+
+        class BlockingClient:
+            def verify_access_token(self, _access_token):
+                with calls_lock:
+                    provider_calls.append(True)
+                provider_entered.set()
+                if not release_provider.wait(timeout=15):
+                    raise RuntimeError("Mock provider release timed out")
+                return phone
+
+        def complete():
+            with Session(self.engine) as db:
+                try:
+                    complete_widget_verification(
+                        db,
+                        business_id=self.business_id,
+                        session_id=conversation.id,
+                        channel="web",
+                        transaction_id=transaction_id,
+                        access_token="mock-token",
+                        client=BlockingClient(),
+                        secret=secret,
+                        now=self.now + timedelta(seconds=1),
+                    )
+                    return "verified"
+                except HTTPException:
+                    return "rejected"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(complete)
+            self.assertTrue(provider_entered.wait(timeout=10))
+            second = pool.submit(complete)
+            self.assertEqual(second.result(timeout=10), "rejected")
+            release_provider.set()
+            self.assertEqual(first.result(timeout=15), "verified")
+
+        self.assertEqual(len(provider_calls), 1)
+
+    def test_postgres_concurrent_widget_transactions_for_same_phone_both_bind_consistently(self):
+        conversation, _credential = self.create_session(identity=f"{self.namespace}-widget-same-phone")
+        secret = "postgres-widget-same-phone-secret-at-least-32-bytes"
+        phone = f"+1{int(self.namespace[:9], 16):010d}"
+        with Session(self.engine) as db:
+            transaction_a, _ = start_widget_verification(
+                db, business_id=self.business_id, session_id=conversation.id,
+                channel="web", phone=phone, secret=secret, client=object(), now=self.now,
+            )
+
+        entered = [threading.Event(), threading.Event()]
+        release = threading.Event()
+
+        class BlockingClient:
+            def __init__(self, index):
+                self.index = index
+
+            def verify_access_token(self, _access_token):
+                entered[self.index].set()
+                if not release.wait(timeout=15):
+                    raise RuntimeError("Mock provider release timed out")
+                return phone
+
+        def complete(transaction_id, client, instant):
+            with Session(self.engine) as db:
+                try:
+                    complete_widget_verification(
+                        db, business_id=self.business_id, session_id=conversation.id,
+                        channel="web", transaction_id=transaction_id,
+                        access_token="mock-token", client=client, secret=secret, now=instant,
+                    )
+                    return "verified"
+                except HTTPException:
+                    return "rejected"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future_a = pool.submit(
+                complete, transaction_a, BlockingClient(0), self.now + timedelta(seconds=2)
+            )
+            self.assertTrue(entered[0].wait(timeout=10))
+            with Session(self.engine) as db:
+                transaction_b, _ = start_widget_verification(
+                    db, business_id=self.business_id, session_id=conversation.id,
+                    channel="web", phone=phone, secret=secret, client=object(),
+                    now=self.now + timedelta(seconds=61),
+                )
+            future_b = pool.submit(
+                complete, transaction_b, BlockingClient(1), self.now + timedelta(seconds=62)
+            )
+            self.assertTrue(entered[1].wait(timeout=10))
+            release.set()
+            outcomes = [future_a.result(timeout=15), future_b.result(timeout=15)]
+
+        self.assertEqual(outcomes, ["verified", "verified"])
+        with Session(self.engine) as db:
+            stored_session = db.get(ConversationSession, conversation.id)
+            self.assertEqual(
+                stored_session.verified_phone_hash,
+                verified_phone_digest(self.business_id, "web", phone, secret=secret),
+            )
+            rows = db.scalars(select(CustomerVerificationTransaction).where(
+                CustomerVerificationTransaction.session_id == conversation.id
+            )).all()
+            self.assertEqual(len(rows), 2)
+            self.assertTrue(all(row.status == "consumed" for row in rows))
+
+    def test_postgres_customer_reassignment_during_widget_verification_blocks_binding(self):
+        conversation, _credential = self.create_session(identity=f"{self.namespace}-widget-reassign")
+        secret = "postgres-widget-reassign-secret-at-least-32-bytes"
+        phone = f"+1{int(self.namespace[:9], 16):010d}"
+        with Session(self.engine) as db:
+            transaction_id, _ = start_widget_verification(
+                db, business_id=self.business_id, session_id=conversation.id,
+                channel="web", phone=phone, secret=secret, client=object(), now=self.now,
+            )
+
+        provider_entered = threading.Event()
+        release_provider = threading.Event()
+
+        class BlockingClient:
+            def verify_access_token(self, _access_token):
+                provider_entered.set()
+                if not release_provider.wait(timeout=15):
+                    raise RuntimeError("Mock provider release timed out")
+                return phone
+
+        def complete():
+            with Session(self.engine) as db:
+                try:
+                    complete_widget_verification(
+                        db, business_id=self.business_id, session_id=conversation.id,
+                        channel="web", transaction_id=transaction_id,
+                        access_token="mock-token", client=BlockingClient(),
+                        secret=secret, now=self.now + timedelta(seconds=1),
+                    )
+                    return "verified"
+                except HTTPException:
+                    return "rejected"
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(complete)
+            self.assertTrue(provider_entered.wait(timeout=10))
+            with Session(self.engine) as db:
+                attach_customer_to_conversation(
+                    db, business_id=self.business_id, session_id=conversation.id,
+                    customer_id=self.customer_id, now=self.now + timedelta(seconds=1),
+                )
+            release_provider.set()
+            self.assertEqual(future.result(timeout=15), "rejected")
+
+        with Session(self.engine) as db:
+            stored_session = db.get(ConversationSession, conversation.id)
+            stored_transaction = db.scalar(select(CustomerVerificationTransaction).where(
+                CustomerVerificationTransaction.transaction_id_hash == hashlib.sha256(
+                    transaction_id.encode("utf-8")
+                ).hexdigest()
+            ))
+            self.assertEqual(stored_session.customer_id, self.customer_id)
+            self.assertIsNone(stored_session.customer_verified_at)
+            self.assertEqual(stored_transaction.status, "failed")
+
+    def test_postgres_concurrent_widget_starts_leave_one_pending_transaction(self):
+        conversation, _credential = self.create_session(identity=f"{self.namespace}-widget-starts")
+        secret = "postgres-widget-test-secret-at-least-32-bytes"
+        phone_a = f"+1{int(self.namespace[:9], 16):010d}"
+        phone_b = f"+1{int(self.namespace[9:18], 16):010d}"
+        barrier = threading.Barrier(2)
+
+        def start(phone):
+            with Session(self.engine) as db:
+                barrier.wait(timeout=10)
+                return start_widget_verification(
+                    db,
+                    business_id=self.business_id,
+                    session_id=conversation.id,
+                    channel="web",
+                    phone=phone,
+                    secret=secret,
+                    client=object(),
+                    now=self.now,
+                )[0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            transaction_ids = list(pool.map(start, (phone_a, phone_b)))
+
+        with Session(self.engine) as db:
+            rows = db.scalars(
+                select(CustomerVerificationTransaction).where(
+                    CustomerVerificationTransaction.session_id == conversation.id
+                )
+            ).all()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(sum(row.status == "pending" for row in rows), 1)
+        self.assertEqual(sum(row.status == "superseded" for row in rows), 1)
 
 
 if __name__ == "__main__":
