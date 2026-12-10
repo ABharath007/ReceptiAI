@@ -4,13 +4,14 @@ from sqlalchemy.orm import Session
 from app.ai.graph import reception_graph
 from app.ai.context import AgentContext
 from app.ai.context_manager import set_context, reset_context
+from app.ai.history_codec import decode_history, encode_messages
 
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_message import ConversationMessage
 
 from app.services.conversation_service import (
+    append_conversation_event,
     create_session,
-    add_message,
 )
 
 
@@ -46,9 +47,6 @@ def invoke_agent(
             .filter(
                 ConversationMessage.session_id == session_id
             )
-            .order_by(
-                ConversationMessage.created_at.asc()
-            )
             .all()
         )
 
@@ -75,25 +73,7 @@ def invoke_agent(
         # LangChain messages
         # -----------------------------------------------------
 
-        messages = []
-
-        for item in history:
-
-            if item.sender == "user":
-
-                messages.append(
-                    HumanMessage(
-                        content=item.message
-                    )
-                )
-
-            elif item.sender == "assistant":
-
-                messages.append(
-                    AIMessage(
-                        content=item.message
-                    )
-                )
+        messages = decode_history(history)
 
         # -----------------------------------------------------
         # Add current user message
@@ -159,20 +139,15 @@ def invoke_agent(
         # -----------------------------------------------------
 
         if context.session_id is not None:
-
-            add_message(
-                db=db,
-                session_id=context.session_id,
-                sender="user",
-                message=message
-            )
-
-            add_message(
-                db=db,
-                session_id=context.session_id,
-                sender="assistant",
-                message=response
-            )
+            for event in encode_messages(
+                [HumanMessage(content=message), AIMessage(content=response)]
+            ):
+                append_conversation_event(
+                    db,
+                    business_id=business_id,
+                    session_id=context.session_id,
+                    **event,
+                )
 
         # -----------------------------------------------------
         # Return response + session ID
