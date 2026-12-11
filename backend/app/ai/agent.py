@@ -13,7 +13,7 @@ class AgentExecutionResult:
 
 
 def invoke_agent(state: ReceptionState) -> AgentExecutionResult:
-    result = reception_graph.invoke(state)
+    result = reception_graph.invoke(state, config={"max_concurrency": 1})
     messages = result.get("messages")
     if not isinstance(messages, list) or not messages:
         raise RuntimeError("The conversation graph returned no messages.")

@@ -15,12 +15,15 @@ from app.models.appointment_status_history import AppointmentStatusHistory
 from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.models.customer import Customer
 from app.models.customer_memory import CustomerMemory
 from app.models.resource import Resource
 from app.models.resource_service import ResourceService
 from app.models.service import Service
 from app.services.conversation_orchestrator import orchestrate_conversation
+from app.services.conversation_turn_service import claim_conversation_turn
 from app.services.customer_memory_service import upsert_customer_memory
 
 
@@ -33,7 +36,7 @@ class CapturingGraph:
         self.context = None
         self.callback = callback
 
-    def invoke(self, state):
+    def invoke(self, state, config=None):
         self.state = state
         self.context = get_context()
         if self.callback is not None:
@@ -63,6 +66,8 @@ class ConversationOrchestratorTests(unittest.TestCase):
                 Customer.__table__,
                 ConversationSession.__table__,
                 ConversationMessage.__table__,
+                ConversationTurn.__table__,
+                ConversationToolOperation.__table__,
                 CustomerMemory.__table__,
                 Resource.__table__,
                 Service.__table__,
@@ -303,6 +308,116 @@ class ConversationOrchestratorTests(unittest.TestCase):
         self.assertEqual(result.response, "A verified response.")
         self.assertEqual(booking_count, 1)
         self.assertIsNone(graph.context.customer_memory_summary)
+
+    def test_durable_turn_persists_ordered_user_and_assistant_events(self):
+        with Session(self.engine) as db:
+            session_id = self._session(db)
+            session = db.get(ConversationSession, session_id)
+            claim = claim_conversation_turn(
+                db,
+                business_id=1,
+                session_id=session_id,
+                channel="website",
+                message="Hello",
+                idempotency_key="orchestrator-key",
+                now=NOW,
+            )
+            graph = CapturingGraph(
+                callback=lambda context: self.assertFalse(
+                    context.db.in_transaction()
+                )
+            )
+            with patch("app.ai.agent.reception_graph", graph):
+                result = orchestrate_conversation(
+                    db,
+                    business_id=1,
+                    channel="website",
+                    session=session,
+                    message="Hello",
+                    turn_claim=claim,
+                )
+            turn = db.get(ConversationTurn, claim.turn_id)
+            events = db.scalars(
+                select(ConversationMessage)
+                .where(ConversationMessage.turn_id == claim.turn_id)
+                .order_by(ConversationMessage.sequence_no)
+            ).all()
+
+        self.assertEqual(result.response, "A verified response.")
+        self.assertEqual(turn.status, "completed")
+        self.assertEqual(
+            [(event.event_type, event.sender, event.message) for event in events],
+            [
+                ("user_message", "user", "Hello"),
+                ("assistant_message", "assistant", "A verified response."),
+            ],
+        )
+        self.assertEqual(len(graph.state["messages"]), 1)
+
+    def test_agent_failure_after_execution_starts_is_terminal_and_safe(self):
+        with Session(self.engine) as db:
+            session_id = self._session(db)
+            session = db.get(ConversationSession, session_id)
+            claim = claim_conversation_turn(
+                db,
+                business_id=1,
+                session_id=session_id,
+                channel="website",
+                message="Book an appointment",
+                idempotency_key="failing-agent-key",
+                now=NOW,
+            )
+
+            class FailedGraph:
+                def invoke(self, _state, config=None):
+                    raise RuntimeError("sensitive provider exception")
+
+            with patch("app.ai.agent.reception_graph", FailedGraph()):
+                with self.assertRaisesRegex(RuntimeError, "sensitive provider exception"):
+                    orchestrate_conversation(
+                        db,
+                        business_id=1,
+                        channel="website",
+                        session=session,
+                        message="Book an appointment",
+                        turn_claim=claim,
+                    )
+            turn = db.get(ConversationTurn, claim.turn_id)
+
+        self.assertEqual(turn.status, "failed")
+        self.assertEqual(turn.failure_code, "execution_outcome_unknown")
+        self.assertNotIn("sensitive", turn.failure_code)
+
+    def test_pre_execution_failure_is_recoverable(self):
+        with Session(self.engine) as db:
+            session_id = self._session(db)
+            session = db.get(ConversationSession, session_id)
+            claim = claim_conversation_turn(
+                db,
+                business_id=1,
+                session_id=session_id,
+                channel="website",
+                message="Hello",
+                idempotency_key="pre-execution-key",
+                now=NOW,
+            )
+            with patch(
+                "app.services.conversation_orchestrator.decode_history",
+                side_effect=RuntimeError("history read failed"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "history read failed"):
+                    orchestrate_conversation(
+                        db,
+                        business_id=1,
+                        channel="website",
+                        session=session,
+                        message="Hello",
+                        turn_claim=claim,
+                    )
+            turn = db.get(ConversationTurn, claim.turn_id)
+
+        self.assertEqual(turn.status, "recoverable")
+        self.assertEqual(turn.failure_code, "safe_to_retry")
 
 
 if __name__ == "__main__":

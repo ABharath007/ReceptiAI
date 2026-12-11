@@ -23,6 +23,9 @@ class ConfigurationError(RuntimeError):
 @dataclass(frozen=True)
 class ConversationSettings:
     session_ttl: timedelta
+    turn_lease_duration: timedelta
+    turn_heartbeat_interval: timedelta
+    turn_max_recoveries: int
     cookie_prefix: str
     cookie_secure: bool
     cookie_samesite: str
@@ -41,6 +44,15 @@ def _boolean_setting(name: str, default: bool) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ConfigurationError(f"{name} must be a boolean value.")
+
+
+def _integer_setting(name: str, default: int, minimum: int, maximum: int) -> int:
+    value = os.getenv(name, str(default)).strip()
+    if not re.fullmatch(r"\d+", value) or not minimum <= int(value) <= maximum:
+        raise ConfigurationError(
+            f"{name} must be an integer from {minimum} to {maximum}."
+        )
+    return int(value)
 
 
 def _validated_origin(value: str) -> str:
@@ -76,6 +88,19 @@ def get_conversation_settings() -> ConversationSettings:
         raise ConfigurationError(
             "CONVERSATION_SESSION_TTL_HOURS must be an integer from 1 to 72."
         )
+
+    turn_lease_seconds = _integer_setting(
+        "CONVERSATION_TURN_LEASE_SECONDS", 90, 2, 86400
+    )
+    turn_heartbeat_seconds = _integer_setting(
+        "CONVERSATION_TURN_HEARTBEAT_SECONDS",
+        min(20, turn_lease_seconds - 1),
+        1,
+        turn_lease_seconds - 1,
+    )
+    turn_max_recoveries = _integer_setting(
+        "CONVERSATION_TURN_MAX_RECOVERIES", 3, 0, 100
+    )
 
     cookie_prefix = os.getenv("CONVERSATION_COOKIE_PREFIX", "receptiai").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", cookie_prefix):
@@ -123,6 +148,9 @@ def get_conversation_settings() -> ConversationSettings:
 
     return ConversationSettings(
         session_ttl=timedelta(hours=int(ttl_value)),
+        turn_lease_duration=timedelta(seconds=turn_lease_seconds),
+        turn_heartbeat_interval=timedelta(seconds=turn_heartbeat_seconds),
+        turn_max_recoveries=turn_max_recoveries,
         cookie_prefix=cookie_prefix,
         cookie_secure=cookie_secure,
         cookie_samesite=cookie_samesite,

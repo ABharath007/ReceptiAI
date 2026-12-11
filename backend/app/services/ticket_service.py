@@ -33,7 +33,8 @@ def create_ticket(
     subject: str,
     description: str,
     appointment_id: int | None = None,
-    priority: str = "MEDIUM"
+    priority: str = "MEDIUM",
+    commit: bool = True,
 ):
     validate_business(db, business_id)
 
@@ -81,8 +82,11 @@ def create_ticket(
     )
 
     db.add(ticket)
-    db.commit()
-    db.refresh(ticket)
+    if commit:
+        db.commit()
+        db.refresh(ticket)
+    else:
+        db.flush()
 
     return ticket
 
@@ -90,7 +94,8 @@ def create_ticket(
 def close_ticket(
     db: Session,
     business_id: int,
-    ticket_id: int
+    ticket_id: int,
+    commit: bool = True,
 ):
     validate_business(db, business_id)
 
@@ -111,8 +116,11 @@ def close_ticket(
 
     ticket.status = "CLOSED"
 
-    db.commit()
-    db.refresh(ticket)
+    if commit:
+        db.commit()
+        db.refresh(ticket)
+    else:
+        db.flush()
 
     return ticket
 

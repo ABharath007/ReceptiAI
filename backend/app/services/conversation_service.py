@@ -23,6 +23,7 @@ from app.models.customer import Customer
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_summary import ConversationSummary
+from app.models.conversation_turn import ConversationTurn
 
 
 WEB_CHANNEL = "web"
@@ -683,6 +684,7 @@ def _same_event(
     tool_call_id: str | None,
     tool_name: str | None,
     turn_id: str | None,
+    tool_operation_id: str | None,
 ) -> bool:
     return all(
         (
@@ -694,8 +696,100 @@ def _same_event(
             existing.tool_call_id == tool_call_id,
             existing.tool_name == tool_name,
             existing.turn_id == turn_id,
+            existing.tool_operation_id == tool_operation_id,
         )
     )
+
+
+def append_conversation_event_in_transaction(
+    db: Session,
+    *,
+    business_id: int,
+    session_id: int,
+    sender: str,
+    message: str,
+    event_type: str,
+    tool_calls=None,
+    event_data=None,
+    tool_call_id: str | None = None,
+    tool_name: str | None = None,
+    turn_id: str | None = None,
+    tool_operation_id: str | None = None,
+    idempotency_key: str | None = None,
+    provider_message_id: str | None = None,
+) -> tuple[ConversationMessage, bool]:
+    """Append an event without committing the caller's transaction."""
+    stored_event_type = _event_type(event_type)
+    if db.scalar(
+        select(ConversationSession.id).where(
+            ConversationSession.id == session_id,
+            ConversationSession.business_id == business_id,
+            ConversationSession.status == "active",
+        )
+    ) is None:
+        raise HTTPException(status_code=404, detail="Conversation session not found.")
+    if turn_id is not None and db.scalar(
+        select(ConversationTurn.id).where(
+            ConversationTurn.id == turn_id,
+            ConversationTurn.business_id == business_id,
+            ConversationTurn.session_id == session_id,
+        )
+    ) is None:
+        raise HTTPException(status_code=404, detail="Conversation turn not found.")
+    if not isinstance(sender, str) or not sender or len(sender) > 50:
+        raise HTTPException(status_code=422, detail="Invalid conversation sender.")
+    if not isinstance(message, str):
+        raise HTTPException(status_code=422, detail="Conversation message must be text.")
+    for value, name in (
+        (idempotency_key, "idempotency key"),
+        (provider_message_id, "provider message ID"),
+    ):
+        if value is not None and (not value or len(value) > 255):
+            raise HTTPException(status_code=422, detail=f"Invalid {name}.")
+
+    replay = _find_replay(
+        db,
+        session_id=session_id,
+        idempotency_key=idempotency_key,
+        provider_message_id=provider_message_id,
+    )
+    if replay is not None:
+        if not _same_event(
+            replay,
+            sender=sender,
+            message=message,
+            event_type=stored_event_type,
+            tool_calls=tool_calls,
+            event_data=event_data,
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            turn_id=turn_id,
+            tool_operation_id=tool_operation_id,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="The event identifier was already used for different content.",
+            )
+        return replay, False
+
+    conversation_message = ConversationMessage(
+        session_id=session_id,
+        sender=sender,
+        message=message,
+        sequence_no=_allocate_next_sequence(db, session_id),
+        event_type=stored_event_type,
+        tool_calls=tool_calls,
+        event_data=event_data,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        turn_id=turn_id,
+        tool_operation_id=tool_operation_id,
+        idempotency_key=idempotency_key,
+        provider_message_id=provider_message_id,
+    )
+    db.add(conversation_message)
+    db.flush()
+    return conversation_message, True
 
 
 def append_conversation_event(
@@ -711,6 +805,7 @@ def append_conversation_event(
     tool_call_id: str | None = None,
     tool_name: str | None = None,
     turn_id: str | None = None,
+    tool_operation_id: str | None = None,
     idempotency_key: str | None = None,
     provider_message_id: str | None = None,
     now: datetime | None = None,
@@ -754,6 +849,7 @@ def append_conversation_event(
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     turn_id=turn_id,
+                    tool_operation_id=tool_operation_id,
                 ):
                     db.rollback()
                     raise HTTPException(
@@ -774,6 +870,7 @@ def append_conversation_event(
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
                 turn_id=turn_id,
+                tool_operation_id=tool_operation_id,
                 idempotency_key=idempotency_key,
                 provider_message_id=provider_message_id,
             )
@@ -805,6 +902,7 @@ def append_conversation_event(
                     tool_call_id=tool_call_id,
                     tool_name=tool_name,
                     turn_id=turn_id,
+                    tool_operation_id=tool_operation_id,
                 ):
                     return replay, False
                 raise HTTPException(

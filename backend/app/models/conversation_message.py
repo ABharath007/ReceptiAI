@@ -3,6 +3,7 @@ from sqlalchemy import (
     Integer,
     String,
     ForeignKey,
+    ForeignKeyConstraint,
     DateTime,
     Text,
     JSON,
@@ -52,6 +53,7 @@ class ConversationMessage(Base):
     tool_call_id = Column(String(255), nullable=True)
     tool_name = Column(String(255), nullable=True)
     turn_id = Column(String(36), nullable=True)
+    tool_operation_id = Column(String(36), nullable=True)
     idempotency_key = Column(String(255), nullable=True)
     provider_message_id = Column(String(255), nullable=True)
 
@@ -81,9 +83,22 @@ class ConversationMessage(Base):
             "provider_message_id",
             name="uq_conversation_messages_session_provider_id",
         ),
+        ForeignKeyConstraint(
+            ["session_id", "turn_id", "tool_operation_id"],
+            [
+                "conversation_tool_operations.session_id",
+                "conversation_tool_operations.turn_id",
+                "conversation_tool_operations.id",
+            ],
+            name="fk_conversation_messages_tool_operation_scope",
+        ),
         Index(
             "ix_conversation_messages_session_turn",
             "session_id",
             "turn_id",
+        ),
+        Index(
+            "ix_conversation_messages_tool_operation",
+            "tool_operation_id",
         ),
     )

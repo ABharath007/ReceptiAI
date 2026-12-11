@@ -85,6 +85,7 @@ def create_or_attach_verified_customer(
     phone: str,
     email: str | None,
     verified_phone_hash: str,
+    commit: bool = True,
 ):
     """Atomically create/find a verified phone identity and attach it to its session."""
     from app.models.conversation_session import ConversationSession
@@ -111,8 +112,11 @@ def create_or_attach_verified_customer(
         if session.customer_id not in (None, customer.id):
             raise HTTPException(status_code=403, detail="Customer verification is required.")
         session.customer_id = customer.id
-        db.commit()
-        db.refresh(customer)
+        if commit:
+            db.commit()
+            db.refresh(customer)
+        else:
+            db.flush()
         return customer
     except HTTPException:
         db.rollback()

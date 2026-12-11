@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+import logging
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.api.conversation_cookies import (
@@ -11,6 +14,7 @@ from app.api.conversation_cookies import (
 )
 from app.config import get_conversation_settings
 from app.database.database import get_db
+from app.models.conversation_session import ConversationSession
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
@@ -23,9 +27,11 @@ from app.services.conversation_service import (
     resume_conversation_session,
 )
 from app.services.conversation_orchestrator import orchestrate_conversation
+from app.services.conversation_turn_service import claim_conversation_turn
 
 
 router = APIRouter(prefix="/chat", tags=["AI Chat"])
+logger = logging.getLogger(__name__)
 
 
 @router.post("/", response_model=ChatResponse)
@@ -33,6 +39,7 @@ def chat(
     request: ChatRequest,
     browser_request: Request,
     response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db)
 ):
     require_allowed_browser_origin(browser_request)
@@ -66,27 +73,92 @@ def chat(
                 raise
 
     if session is None:
-        session, credential = create_conversation_session(
+        try:
+            session, credential = create_conversation_session(
+                db,
+                business.id,
+                expires_in=settings.session_ttl,
+                channel=WEBSITE_CHANNEL,
+                channel_identity=identity,
+            )
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            return JSONResponse(
+                status_code=409,
+                content={"detail": exc.detail},
+                headers={"Retry-After": "1"},
+            )
+
+    try:
+        if credential is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Conversation session credentials are unavailable.",
+            )
+        turn_claim = claim_conversation_turn(
             db,
-            business.id,
-            expires_in=settings.session_ttl,
-            channel=WEBSITE_CHANNEL,
-            channel_identity=identity,
+            business_id=business.id,
+            session_id=session.id,
+            channel=session.channel,
+            message=request.message,
+            idempotency_key=idempotency_key,
         )
+        if turn_claim.replayed:
+            if turn_claim.response is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The completed turn response is unavailable.",
+                )
+            response.headers["Idempotency-Replayed"] = "true"
+            set_session_cookies(
+                response,
+                business_id=business.id,
+                identity=identity,
+                credential=credential,
+            )
+            return ChatResponse(response=turn_claim.response)
 
-    if credential is None:
-        raise HTTPException(
+        session = db.get(ConversationSession, turn_claim.session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Conversation session not found.")
+        result = orchestrate_conversation(
+            db,
+            business_id=business.id,
+            channel=session.channel,
+            session=session,
+            message=request.message,
+            turn_claim=turn_claim,
+        )
+    except HTTPException as exc:
+        error_response = JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=exc.headers,
+        )
+        if credential is not None:
+            set_session_cookies(
+                error_response,
+                business_id=business.id,
+                identity=identity,
+                credential=credential,
+            )
+        return error_response
+    except Exception as exc:
+        logger.error("Conversation request failed (%s).", type(exc).__name__)
+        error_response = JSONResponse(
             status_code=500,
-            detail="Conversation session credentials are unavailable.",
+            content={"detail": "Conversation processing failed."},
         )
+        if credential is not None:
+            set_session_cookies(
+                error_response,
+                business_id=business.id,
+                identity=identity,
+                credential=credential,
+            )
+        return error_response
 
-    result = orchestrate_conversation(
-        db,
-        business_id=business.id,
-        channel=session.channel,
-        session=session,
-        message=request.message,
-    )
     set_session_cookies(
         response,
         business_id=business.id,

@@ -25,6 +25,8 @@ from app.models.knowledge_base import KnowledgeBase
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_summary import ConversationSummary
+from app.models.conversation_turn import ConversationTurn
+from app.models.conversation_tool_operation import ConversationToolOperation
 from app.models.customer_memory import CustomerMemory
 from app.models.customer_verification_challenge import CustomerVerificationChallenge
 from app.models.customer_verification_rate_limit import CustomerVerificationRateLimit

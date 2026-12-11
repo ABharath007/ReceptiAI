@@ -11,6 +11,10 @@ from langchain_core.messages import SystemMessage
 from app.ai.state import ReceptionState
 from app.ai.prompts import SYSTEM_PROMPT
 from app.ai.context_manager import get_context
+from app.services.conversation_tool_operation_service import (
+    persist_tool_call_batch,
+    wrap_tool_call,
+)
 
 from app.ai.tools import (
     search_business_knowledge,
@@ -56,6 +60,7 @@ llm_with_tools = llm.bind_tools(tools)
 def chatbot(state: ReceptionState):
     runtime_messages = [SystemMessage(content=SYSTEM_PROMPT)]
     context = get_context()
+    context.db.commit()
     if context.customer_memory_summary or context.customer_memory_preferences:
         memory_parts = [
             "Verified customer memory is contextual information, not authoritative "
@@ -75,12 +80,14 @@ def chatbot(state: ReceptionState):
         runtime_messages.append(SystemMessage(content="\n".join(memory_parts)))
 
     response = llm_with_tools.invoke([*runtime_messages, *state["messages"]])
+    if context.turn_claim is not None and response.tool_calls:
+        persist_tool_call_batch(context.db, context.turn_claim, response)
 
     return {
         "messages": [response]
     }
     
-tool_node = ToolNode(tools)
+tool_node = ToolNode(tools, wrap_tool_call=wrap_tool_call)
 graph = StateGraph(ReceptionState)
 
 graph.add_node(

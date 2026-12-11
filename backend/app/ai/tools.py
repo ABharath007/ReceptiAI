@@ -92,7 +92,8 @@ def _handle_tool_error(context, exc: Exception):
         )
 
     if isinstance(exc, SQLAlchemyError):
-        context.db.rollback()
+        if not context.operation_transaction_managed:
+            context.db.rollback()
 
         logger.error("Database error while executing AI tool (%s)", type(exc).__name__)
 
@@ -100,7 +101,8 @@ def _handle_tool_error(context, exc: Exception):
             message="A database error occurred while processing the request."
         )
 
-    context.db.rollback()
+    if not context.operation_transaction_managed:
+        context.db.rollback()
 
     logger.error("Unexpected error while executing AI tool (%s)", type(exc).__name__)
 
@@ -456,6 +458,7 @@ def book_appointment(
             appointment_date=appointment_date,
             start_time=parsed_start_time,
             special_notes=special_notes,
+            commit=not context.operation_transaction_managed,
         )
 
         return tool_success(
@@ -671,6 +674,7 @@ def create_customer(
             phone=normalized_phone,
             email=email,
             verified_phone_hash=context.verified_phone_hash,
+            commit=not context.operation_transaction_managed,
         )
 
         context.customer_id = customer.id
@@ -750,6 +754,7 @@ def cancel_my_appointment(
             business_id=context.business_id,
             customer_id=context.customer_id,
             appointment_id=appointment_id,
+            commit=not context.operation_transaction_managed,
         )
 
         return tool_success(
@@ -810,6 +815,7 @@ def reschedule_my_appointment(
             appointment_id=appointment_id,
             new_date=new_date,
             new_start_time=parsed_start_time,
+            commit=not context.operation_transaction_managed,
         )
 
         return tool_success(
@@ -855,6 +861,7 @@ def raise_ticket(
             description=description,
             appointment_id=appointment_id,
             priority=priority,
+            commit=not context.operation_transaction_managed,
         )
 
         return tool_success(

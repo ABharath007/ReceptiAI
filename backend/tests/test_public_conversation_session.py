@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -28,7 +28,10 @@ from app.database.database import get_db
 from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
+from app.models.conversation_turn import ConversationTurn
+from app.models.user import User
 from app.services.conversation_service import create_conversation_session
+from app.services.conversation_turn_service import complete_conversation_turn
 
 
 ORIGIN = "https://widget.example.test"
@@ -41,6 +44,9 @@ class PublicConversationSessionTests(unittest.TestCase):
             os.environ,
             {
                 "CONVERSATION_SESSION_TTL_HOURS": "24",
+                "CONVERSATION_TURN_LEASE_SECONDS": "90",
+                "CONVERSATION_TURN_HEARTBEAT_SECONDS": "20",
+                "CONVERSATION_TURN_MAX_RECOVERIES": "3",
                 "CONVERSATION_COOKIE_PREFIX": "receptiai_test",
                 "CONVERSATION_COOKIE_SECURE": "false",
                 "CONVERSATION_COOKIE_SAMESITE": "lax",
@@ -108,19 +114,50 @@ class PublicConversationSessionTests(unittest.TestCase):
             headers["X-CSRF-Token"] = csrf_value
         return headers
 
-    def _chat(self, business_slug="clinic-one", *, origin=ORIGIN, csrf=True):
+    def _chat(
+        self,
+        business_slug="clinic-one",
+        *,
+        origin=ORIGIN,
+        csrf=True,
+        message="Hello",
+        idempotency_key=None,
+    ):
+        headers = self._headers(business_slug, origin=origin, csrf=csrf)
+        if idempotency_key is not None:
+            headers["Idempotency-Key"] = idempotency_key
         return self.client.post(
             "/chat/",
-            json={"business_slug": business_slug, "message": "Hello"},
-            headers=self._headers(business_slug, origin=origin, csrf=csrf),
+            json={"business_slug": business_slug, "message": message},
+            headers=headers,
         )
 
-    def _invoke_chat(self, business_slug="clinic-one"):
+    def _complete_mock_turn(self, db, **kwargs):
+        session = kwargs["session"]
+        complete_conversation_turn(
+            db,
+            kwargs["turn_claim"],
+            response="Hello",
+        )
+        db.refresh(session)
+        return SimpleNamespace(response="Hello")
+
+    def _invoke_chat(
+        self,
+        business_slug="clinic-one",
+        *,
+        message="Hello",
+        idempotency_key=None,
+    ):
         with patch(
-            "app.api.routes.chat.orchestrate_conversation"
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
         ) as orchestrator:
-            orchestrator.return_value = SimpleNamespace(response="Hello")
-            response = self._chat(business_slug)
+            response = self._chat(
+                business_slug,
+                message=message,
+                idempotency_key=idempotency_key,
+            )
         csrf_token = response.headers.get("x-csrf-token")
         if csrf_token:
             business_id = {"clinic-one": 1, "clinic-two": 2}[business_slug]
@@ -178,6 +215,18 @@ class PublicConversationSessionTests(unittest.TestCase):
             response.headers["x-csrf-token"],
             self.client.cookies.get(csrf_cookie_name(1)),
         )
+        with Session(self.engine) as db:
+            turn = db.scalar(select(ConversationTurn))
+            events = db.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.turn_id == turn.id
+                ).order_by(ConversationMessage.sequence_no)
+            ).all()
+        self.assertEqual(turn.status, "completed")
+        self.assertEqual([event.event_type for event in events], [
+            "user_message",
+            "assistant_message",
+        ])
         session_cookie = next(
             value
             for value in response.headers.get_list("set-cookie")
@@ -240,12 +289,20 @@ class PublicConversationSessionTests(unittest.TestCase):
         old_session_id = first_invoke.call_args.kwargs["session"].id
         with Session(self.engine) as db:
             old_session = db.get(ConversationSession, old_session_id)
+            next_sequence = (
+                db.scalar(
+                    select(func.max(ConversationMessage.sequence_no)).where(
+                        ConversationMessage.session_id == old_session_id
+                    )
+                )
+                or 0
+            ) + 1
             db.add(
                 ConversationMessage(
                     session_id=old_session_id,
                     sender="user",
                     message="Keep this history",
-                    sequence_no=1,
+                    sequence_no=next_sequence,
                     event_type="user_message",
                 )
             )
@@ -264,7 +321,10 @@ class PublicConversationSessionTests(unittest.TestCase):
                     ConversationMessage.session_id == old_session_id
                 )
             ).all()
-        self.assertEqual([message.message for message in messages], ["Keep this history"])
+        self.assertEqual(
+            [message.message for message in messages],
+            ["Hello", "Hello", "Keep this history"],
+        )
 
     def test_closed_session_is_not_resumed(self):
         first_response, first_invoke = self._invoke_chat()
@@ -447,6 +507,103 @@ class PublicConversationSessionTests(unittest.TestCase):
         ):
             with self.assertRaises(ConfigurationError):
                 get_conversation_settings()
+
+    def test_turn_lease_and_recovery_defaults_are_configurable(self):
+        settings = get_conversation_settings()
+        self.assertEqual(settings.turn_lease_duration, timedelta(seconds=90))
+        self.assertEqual(settings.turn_heartbeat_interval, timedelta(seconds=20))
+        self.assertEqual(settings.turn_max_recoveries, 3)
+
+        with patch.dict(
+            os.environ,
+            {
+                "CONVERSATION_TURN_LEASE_SECONDS": "10",
+                "CONVERSATION_TURN_HEARTBEAT_SECONDS": "10",
+            },
+        ):
+            with self.assertRaises(ConfigurationError):
+                get_conversation_settings()
+
+    def test_completed_idempotency_key_replays_response_without_orchestrator(self):
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
+        ) as orchestrator:
+            first = self._chat(idempotency_key="public-client-key")
+            self.csrf_tokens[1] = first.headers["x-csrf-token"]
+            replay = self._chat(idempotency_key="public-client-key")
+
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(replay.status_code, 200, replay.text)
+        self.assertEqual(replay.json(), {"response": "Hello"})
+        self.assertEqual(replay.headers.get("idempotency-replayed"), "true")
+        orchestrator.assert_called_once()
+
+    def test_idempotency_key_content_mismatch_returns_409(self):
+        first, _orchestrator = self._invoke_chat(idempotency_key="same-key")
+        self.assertEqual(first.status_code, 200)
+
+        mismatch = self._chat(
+            message="Different message",
+            idempotency_key="same-key",
+        )
+
+        self.assertEqual(mismatch.status_code, 409)
+
+    def test_first_chat_failure_still_returns_session_cookies(self):
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=RuntimeError("test-only failure"),
+        ):
+            response = self._chat(idempotency_key="failed-first-request")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertTrue(self.client.cookies.get(browser_identity_cookie_name()))
+        self.assertTrue(self.client.cookies.get(session_credential_cookie_name(1)))
+        self.assertTrue(self.client.cookies.get(csrf_cookie_name(1)))
+        self.assertNotIn("test-only failure", response.text)
+
+    def test_concurrent_first_session_identity_conflict_is_retryable(self):
+        identity = new_browser_identity()
+        identity_cookie = browser_identity_cookie_name()
+        self.client.cookies.set(
+            identity_cookie,
+            identity,
+            domain="testserver.local",
+            path="/",
+        )
+        competing_client = TestClient(self.app)
+        competing_client.cookies.set(
+            identity_cookie,
+            identity,
+            domain="testserver.local",
+            path="/",
+        )
+        try:
+            with patch(
+                "app.api.routes.chat.orchestrate_conversation",
+                side_effect=self._complete_mock_turn,
+            ) as orchestrator:
+                first = self._chat()
+                conflict = competing_client.post(
+                    "/chat/",
+                    json={"business_slug": "clinic-one", "message": "Hello"},
+                    headers={"Origin": ORIGIN},
+                )
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(conflict.status_code, 409, conflict.text)
+            self.assertEqual(conflict.headers.get("retry-after"), "1")
+            orchestrator.assert_called_once()
+            with Session(self.engine) as db:
+                active_sessions = db.scalar(
+                    select(func.count()).select_from(ConversationSession).where(
+                        ConversationSession.business_id == 1,
+                        ConversationSession.status == "active",
+                    )
+                )
+            self.assertEqual(active_sessions, 1)
+        finally:
+            competing_client.close()
 
     def test_secure_configuration_marks_session_cookies_secure(self):
         with patch.dict(os.environ, {"CONVERSATION_COOKIE_SECURE": "true"}):

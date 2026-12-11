@@ -42,8 +42,13 @@ app.add_middleware(
     allow_origins=list(get_conversation_settings().allowed_origins),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-CSRF-Token"],
-    expose_headers=["X-CSRF-Token"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Idempotency-Key",
+        "X-CSRF-Token",
+    ],
+    expose_headers=["Idempotency-Replayed", "Retry-After", "X-CSRF-Token"],
 )
 
 

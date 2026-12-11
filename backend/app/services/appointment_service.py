@@ -99,6 +99,7 @@ def cancel_customer_appointment(
     business_id: int,
     customer_id: int,
     appointment_id: int,
+    commit: bool = True,
 ):
     appointment = get_customer_appointment(
         db=db,
@@ -125,8 +126,11 @@ def cancel_customer_appointment(
         new_status="CANCELLED",
     )
 
-    db.commit()
-    db.refresh(appointment)
+    if commit:
+        db.commit()
+        db.refresh(appointment)
+    else:
+        db.flush()
 
     return appointment
 
@@ -138,6 +142,7 @@ def reschedule_customer_appointment(
     appointment_id: int,
     new_date: date,
     new_start_time: time,
+    commit: bool = True,
 ):
     appointment = get_customer_appointment(
         db=db,
@@ -199,7 +204,10 @@ def reschedule_customer_appointment(
     appointment.start_time = new_start_time
     appointment.end_time = new_end_datetime.time()
 
-    db.commit()
-    db.refresh(appointment)
+    if commit:
+        db.commit()
+        db.refresh(appointment)
+    else:
+        db.flush()
 
     return appointment

@@ -24,6 +24,8 @@ from app.database.base import Base
 from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.models.customer import Customer
 
 
@@ -307,6 +309,8 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
                 Customer.__table__,
                 ConversationSession.__table__,
                 ConversationMessage.__table__,
+                ConversationTurn.__table__,
+                ConversationToolOperation.__table__,
             ],
         )
         self.now = datetime.now(timezone.utc)
@@ -392,9 +396,11 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
         class FakeGraph:
             def __init__(self):
                 self.state = None
+                self.config = None
 
-            def invoke(self, state):
+            def invoke(self, state, config=None):
                 self.state = state
+                self.config = config
                 return {
                     "messages": [
                         *state["messages"],
@@ -451,6 +457,7 @@ class AgentHistoryIntegrationTests(unittest.TestCase):
                         any(isinstance(message, SystemMessage) for message in messages)
                     )
                     self.assertEqual(result.response, "Mocked answer")
+                    self.assertEqual(fake_graph.config, {"max_concurrency": 1})
 
                     persisted = db.scalars(
                         select(ConversationMessage)

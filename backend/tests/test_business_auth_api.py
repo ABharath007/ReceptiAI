@@ -23,12 +23,16 @@ from app.models.business import Business
 from app.models.business_membership import BusinessMembership
 from app.models.appointment import Appointment
 from app.models.conversation_session import ConversationSession
+from app.models.conversation_message import ConversationMessage
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.models.customer import Customer
 from app.models.resource import Resource
 from app.models.user import User
 from app.models.service import Service
 from app.schemas.chat import ChatRequest
 from app.services.business_identity_service import verify_business_for_public_chat
+from app.services.conversation_turn_service import complete_conversation_turn
 
 
 TABLES = [
@@ -40,6 +44,9 @@ TABLES = [
     Resource.__table__,
     Appointment.__table__,
     ConversationSession.__table__,
+    ConversationMessage.__table__,
+    ConversationTurn.__table__,
+    ConversationToolOperation.__table__,
 ]
 
 
@@ -278,7 +285,17 @@ class BusinessAuthApiTests(unittest.TestCase):
             self.assertEqual(denied.status_code, 422)
             orchestrator.assert_not_called()
 
-            orchestrator.return_value = SimpleNamespace(response="Hello")
+            def complete_mock_turn(db, **kwargs):
+                session = kwargs["session"]
+                complete_conversation_turn(
+                    db,
+                    kwargs["turn_claim"],
+                    response="Hello",
+                )
+                db.refresh(session)
+                return SimpleNamespace(response="Hello")
+
+            orchestrator.side_effect = complete_mock_turn
             response = self.client.post(
                 "/chat/",
                 json={"business_slug": slug, "message": "Hello"},

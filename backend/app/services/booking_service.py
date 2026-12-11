@@ -22,6 +22,7 @@ def create_booking(
     appointment_date: date,
     start_time: time,
     special_notes: str | None = None,
+    commit: bool = True,
 ):
     business = (
         db.query(Business)
@@ -138,7 +139,10 @@ def create_booking(
         new_status="BOOKED",
     )
 
-    db.commit()
-    db.refresh(appointment)
+    if commit:
+        db.commit()
+        db.refresh(appointment)
+    else:
+        db.flush()
 
     return appointment

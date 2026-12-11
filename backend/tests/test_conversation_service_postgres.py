@@ -25,6 +25,8 @@ from app.models.customer import Customer
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_summary import ConversationSummary
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.models.customer_memory import CustomerMemory
 from app.models.customer_verification_challenge import CustomerVerificationChallenge
 from app.models.customer_verification_rate_limit import CustomerVerificationRateLimit
@@ -128,6 +130,8 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     Customer.__table__,
                     ConversationSession.__table__,
                     ConversationMessage.__table__,
+                    ConversationTurn.__table__,
+                    ConversationToolOperation.__table__,
                     ConversationSummary.__table__,
                     CustomerMemory.__table__,
                     CustomerVerificationChallenge.__table__,
@@ -144,6 +148,8 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     "customers",
                     "conversation_sessions",
                     "conversation_messages",
+                    "conversation_turns",
+                    "conversation_tool_operations",
                     "conversation_summaries",
                     "customer_memories",
                     "customer_verification_challenges",

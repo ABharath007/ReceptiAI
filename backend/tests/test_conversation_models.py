@@ -9,6 +9,8 @@ from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
 from app.models.conversation_summary import ConversationSummary
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.models.customer import Customer
 
 
@@ -30,6 +32,8 @@ class ConversationModelTests(unittest.TestCase):
                 ConversationSession.__table__,
                 ConversationMessage.__table__,
                 ConversationSummary.__table__,
+                ConversationTurn.__table__,
+                ConversationToolOperation.__table__,
             ],
         )
         with Session(self.engine) as db:

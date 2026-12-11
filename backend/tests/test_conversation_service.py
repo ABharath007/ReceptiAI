@@ -15,6 +15,8 @@ from app.models.business import Business
 from app.models.customer import Customer
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
+from app.models.conversation_tool_operation import ConversationToolOperation
+from app.models.conversation_turn import ConversationTurn
 from app.services.conversation_service import (
     add_message,
     append_conversation_event,
@@ -42,6 +44,8 @@ class ConversationServiceTests(unittest.TestCase):
             Customer.__table__,
             ConversationSession.__table__,
             ConversationMessage.__table__,
+            ConversationTurn.__table__,
+            ConversationToolOperation.__table__,
         ]
         Business.metadata.create_all(self.engine, tables=BaseTables)
         with Session(self.engine) as db:
@@ -463,6 +467,7 @@ class ConversationServiceTests(unittest.TestCase):
             Business.metadata.create_all(engine, tables=[
                 Business.__table__, Customer.__table__,
                 ConversationSession.__table__, ConversationMessage.__table__,
+                ConversationTurn.__table__, ConversationToolOperation.__table__,
             ])
             with Session(engine) as db:
                 db.add(Business(
