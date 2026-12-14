@@ -2,6 +2,8 @@ import json
 
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import ToolNode, tools_condition
+from langgraph.prebuilt.tool_node import ToolCallRequest, ToolInvocationError
+from pydantic import ValidationError
 
 from langchain_groq import ChatGroq
 from dotenv import load_dotenv
@@ -36,10 +38,25 @@ from app.ai.tools import (
 
 load_dotenv()
 
-llm = ChatGroq(
-    model="openai/gpt-oss-120b",
-    temperature=0
-)
+MAX_TOOL_CYCLES = 8
+
+
+class ToolCycleLimitExceeded(RuntimeError):
+    pass
+
+
+_llm_with_tools = None
+
+
+def _get_llm_with_tools():
+    global _llm_with_tools
+    if _llm_with_tools is None:
+        llm = ChatGroq(
+            model="openai/gpt-oss-120b",
+            temperature=0
+        )
+        _llm_with_tools = llm.bind_tools(tools)
+    return _llm_with_tools
 
 tools = [
     search_business_knowledge,
@@ -59,12 +76,9 @@ tools = [
     list_my_open_tickets,
 ]
 
-llm_with_tools = llm.bind_tools(tools)
-
 def chatbot(state: ReceptionState):
     runtime_messages = [SystemMessage(content=SYSTEM_PROMPT)]
     context = get_context()
-    context.db.commit()
     if context.customer_memory_summary or context.customer_memory_preferences:
         memory_parts = [
             "Verified customer memory is contextual information, not authoritative "
@@ -83,15 +97,62 @@ def chatbot(state: ReceptionState):
             )
         runtime_messages.append(SystemMessage(content="\n".join(memory_parts)))
 
-    response = llm_with_tools.invoke([*runtime_messages, *state["messages"]])
-    if context.turn_claim is not None and response.tool_calls:
-        persist_tool_call_batch(context.db, context.turn_claim, response)
+    response = _get_llm_with_tools().invoke(
+        [*runtime_messages, *state["messages"]]
+    )
+    if response.tool_calls:
+        cycles = state.get("tool_cycle_count", 0) + 1
+        if cycles > MAX_TOOL_CYCLES:
+            raise ToolCycleLimitExceeded(
+                "Tool execution cycle limit exceeded."
+            )
+        if context.turn_claim is not None:
+            persist_tool_call_batch(context.db, context.turn_claim, response)
+        return {
+            "messages": [response],
+            "tool_cycle_count": cycles,
+        }
 
     return {
         "messages": [response]
     }
-    
-tool_node = ToolNode(tools, wrap_tool_call=wrap_tool_call)
+
+class _PropagatingToolNode(ToolNode):
+    """ToolNode whose wrap_tool_call exceptions always propagate.
+
+    The stock ToolNode converts *any* exception raised by wrap_tool_call
+    into an error ToolMessage whenever handle_tool_errors is truthy,
+    ignoring the configured handled types. Infrastructure failures
+    (fencing violations, stale ownership, ledger errors) must reach the
+    orchestrator instead, so wrapper exceptions are re-raised here.
+    Tool-usage errors are still handled inside _execute_tool_sync,
+    which respects handle_tool_errors.
+    """
+
+    def _run_one(self, call, input_type, tool_runtime):
+        tool = self.tools_by_name.get(call["name"])
+        tool_request = ToolCallRequest(
+            tool_call=call,
+            tool=tool,
+            state=tool_runtime.state,
+            runtime=tool_runtime,
+        )
+        config = tool_runtime.config
+
+        if self._wrap_tool_call is None:
+            return self._execute_tool_sync(tool_request, input_type, config)
+
+        def execute(req):
+            return self._execute_tool_sync(req, input_type, config)
+
+        return self._wrap_tool_call(tool_request, execute)
+
+
+tool_node = _PropagatingToolNode(
+    tools,
+    wrap_tool_call=wrap_tool_call,
+    handle_tool_errors=(ToolInvocationError, ValidationError, ValueError),
+)
 graph = StateGraph(ReceptionState)
 
 graph.add_node(

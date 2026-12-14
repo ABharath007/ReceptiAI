@@ -139,6 +139,7 @@ def orchestrate_conversation(
             "ticket_id": None,
             "session_id": active_session.id,
             "response": None,
+            "tool_cycle_count": 0,
         }
 
         db.commit()

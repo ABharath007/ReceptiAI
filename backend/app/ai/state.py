@@ -39,3 +39,6 @@ class ReceptionState(TypedDict):
 
     # Final AI response
     response: Optional[str]
+
+    # Number of tool-call cycles executed in this invocation
+    tool_cycle_count: int
