@@ -76,7 +76,10 @@ def serialize_ticket(ticket) -> dict:
         "subject": ticket.subject,
         "description": ticket.description,
         "status": ticket.status,
-        "priority": ticket.priority
+        "priority": ticket.priority,
+        "created_at": (
+            str(ticket.created_at) if ticket.created_at else None
+        )
     }
 
 

@@ -30,6 +30,8 @@ from app.ai.tools import (
     cancel_my_appointment,
     reschedule_my_appointment,
     raise_ticket,
+    close_ticket,
+    list_my_open_tickets,
 )
 
 load_dotenv()
@@ -50,9 +52,11 @@ tools = [
     find_service_by_name,
     create_customer,
     raise_ticket,
+    close_ticket,
     list_my_appointments,
     cancel_my_appointment,
     reschedule_my_appointment,
+    list_my_open_tickets,
 ]
 
 llm_with_tools = llm.bind_tools(tools)

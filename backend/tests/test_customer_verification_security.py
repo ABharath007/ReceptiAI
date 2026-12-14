@@ -16,6 +16,7 @@ from app.models.resource import Resource
 from app.models.resource_service import ResourceService
 from app.models.service import Service
 from app.models.appointment import Appointment
+from app.models.ticket import Ticket
 from app.services.customer_verification_service import (
     GENERIC_OTP_MESSAGE,
     MockOtpDelivery,
@@ -27,9 +28,16 @@ from app.services.ticket_service import create_ticket
 from app.services.conversation_service import attach_customer_to_conversation, close_conversation_session
 from app.ai.context import AgentContext
 from app.ai.context_manager import set_context, reset_context
-from app.ai.tools import cancel_my_appointment, find_customer_by_phone, list_my_appointments
+from app.ai.tools import (
+    cancel_my_appointment,
+    close_ticket,
+    find_customer_by_phone,
+    list_my_appointments,
+    list_my_open_tickets,
+)
 from app.ai.graph import tools as public_graph_tools
 from app.services.customer_verification_service import verified_phone_digest
+from app.services.ticket_service import close_ticket as admin_close_ticket
 
 
 TEST_SECRET = "unit-test-only-secret-that-is-at-least-32-bytes"
@@ -57,6 +65,7 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
                 Customer(id=11, business_id=1, name="A", phone="+15551234567"),
                 Customer(id=12, business_id=1, name="C", phone="+15550000000"),
                 Customer(id=22, business_id=2, name="B", phone="+15557654321"),
+                Customer(id=13, business_id=1, name="No Tickets", phone="+15559999999"),
                 Resource(id=31, business_id=1, name="R1", resource_type="staff", is_active=True),
                 Resource(id=32, business_id=2, name="R2", resource_type="staff", is_active=True),
                 Service(id=41, business_id=1, name="S1", duration_minutes=30, price=100, is_active=True),
@@ -77,6 +86,13 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
                 Appointment(id=71, business_id=1, customer_id=11, resource_id=31, appointment_date=self.now.date(), start_time=self.now.time().replace(tzinfo=None), end_time=(self.now+timedelta(minutes=30)).time().replace(tzinfo=None), status="BOOKED"),
                 Appointment(id=72, business_id=1, customer_id=12, resource_id=31, appointment_date=self.now.date(), start_time=self.now.time().replace(tzinfo=None), end_time=(self.now+timedelta(minutes=30)).time().replace(tzinfo=None), status="BOOKED"),
                 Appointment(id=73, business_id=2, customer_id=22, resource_id=32, appointment_date=self.now.date(), start_time=self.now.time().replace(tzinfo=None), end_time=(self.now+timedelta(minutes=30)).time().replace(tzinfo=None), status="BOOKED"),
+            ])
+            db.commit()
+            db.add_all([
+                Ticket(id=81, business_id=1, customer_id=11, subject="Own open", description="Customer 11 open ticket", status="OPEN", priority="MEDIUM"),
+                Ticket(id=82, business_id=1, customer_id=11, subject="Own closed", description="Customer 11 closed ticket", status="CLOSED", priority="LOW"),
+                Ticket(id=83, business_id=1, customer_id=12, subject="Other customer", description="Customer 12 open ticket", status="OPEN", priority="HIGH"),
+                Ticket(id=84, business_id=2, customer_id=22, subject="Other business", description="Business 2 open ticket", status="OPEN", priority="MEDIUM"),
             ])
             db.commit()
 
@@ -235,11 +251,130 @@ class CustomerVerificationSecurityTests(unittest.TestCase):
             finally:
                 reset_context(token)
 
-    def test_public_graph_excludes_identity_lookup_and_staff_ticket_tools(self):
-        public_tool_names = {item.name for item in public_graph_tools}
-        self.assertNotIn("find_customer_by_phone", public_tool_names)
-        self.assertNotIn("close_ticket", public_tool_names)
-        self.assertNotIn("list_open_tickets", public_tool_names)
+    def test_public_graph_tool_registry(self):
+        tool_names = [item.name for item in public_graph_tools]
+        self.assertIn("close_ticket", tool_names)
+        self.assertIn("list_my_open_tickets", tool_names)
+        self.assertNotIn("list_open_tickets", tool_names)
+        self.assertNotIn("find_customer_by_phone", tool_names)
+        self.assertEqual(len(tool_names), len(set(tool_names)))
+
+    def _verify_session(self, db, *, session_id=61, customer_id=11, phone="+15551234567"):
+        session = db.get(ConversationSession, session_id)
+        session.customer_id = customer_id
+        session.customer_verified_at = self.now
+        session.verified_phone_hash = verified_phone_digest(1, "web", phone, secret=TEST_SECRET)
+        session.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        db.commit()
+        return session.verified_phone_hash
+
+    def _verified_context(self, db, phone_hash, *, customer_id=11, session_id=61):
+        return AgentContext(
+            db=db,
+            business_id=1,
+            customer_id=customer_id,
+            session_id=session_id,
+            customer_verified=True,
+            verified_phone_hash=phone_hash,
+        )
+
+    def test_close_ticket_requires_verified_customer(self):
+        with Session(self.engine) as db:
+            context = AgentContext(db=db, business_id=1)
+            token = set_context(context)
+            try:
+                result = close_ticket.invoke({"ticket_id": 81})
+                self.assertFalse(result["success"])
+                self.assertEqual(
+                    result["message"],
+                    "Customer verification is required for this operation.",
+                )
+            finally:
+                reset_context(token)
+            self.assertEqual(db.get(Ticket, 81).status, "OPEN")
+
+    def test_verified_customer_closes_only_their_own_ticket(self):
+        with Session(self.engine) as db:
+            phone_hash = self._verify_session(db)
+            context = self._verified_context(db, phone_hash)
+            token = set_context(context)
+            try:
+                own = close_ticket.invoke({"ticket_id": 81})
+                self.assertTrue(own["success"])
+                self.assertEqual(own["data"]["status"], "CLOSED")
+
+                for ticket_id in (83, 84):
+                    result = close_ticket.invoke({"ticket_id": ticket_id})
+                    self.assertFalse(result["success"])
+                    self.assertEqual(result["message"], "Ticket not found")
+            finally:
+                reset_context(token)
+            self.assertEqual(db.get(Ticket, 81).status, "CLOSED")
+            self.assertEqual(db.get(Ticket, 83).status, "OPEN")
+            self.assertEqual(db.get(Ticket, 84).status, "OPEN")
+
+    def test_admin_close_ticket_still_closes_any_business_ticket(self):
+        with Session(self.engine) as db:
+            closed = admin_close_ticket(db, business_id=1, ticket_id=83)
+            self.assertEqual(closed.status, "CLOSED")
+            self.assertEqual(db.get(Ticket, 83).status, "CLOSED")
+
+    def test_list_my_open_tickets_returns_only_own_open_tickets(self):
+        with Session(self.engine) as db:
+            phone_hash = self._verify_session(db)
+            context = self._verified_context(db, phone_hash)
+            token = set_context(context)
+            try:
+                result = list_my_open_tickets.invoke({})
+                self.assertTrue(result["success"])
+                tickets = result["data"]["tickets"]
+                self.assertEqual(len(tickets), 1)
+                self.assertEqual(tickets[0]["ticket_id"], 81)
+                self.assertEqual(tickets[0]["status"], "OPEN")
+                self.assertIn("subject", tickets[0])
+                self.assertIn("priority", tickets[0])
+                self.assertIn("created_at", tickets[0])
+            finally:
+                reset_context(token)
+
+    def test_list_my_open_tickets_scoped_per_customer(self):
+        with Session(self.engine) as db:
+            phone_hash = self._verify_session(db, customer_id=12, phone="+15550000000")
+            context = self._verified_context(db, phone_hash, customer_id=12)
+            token = set_context(context)
+            try:
+                result = list_my_open_tickets.invoke({})
+                self.assertTrue(result["success"])
+                tickets = result["data"]["tickets"]
+                self.assertEqual([t["ticket_id"] for t in tickets], [83])
+            finally:
+                reset_context(token)
+
+    def test_list_my_open_tickets_empty_state(self):
+        with Session(self.engine) as db:
+            phone_hash = self._verify_session(db, customer_id=13, phone="+15559999999")
+            context = self._verified_context(db, phone_hash, customer_id=13)
+            token = set_context(context)
+            try:
+                result = list_my_open_tickets.invoke({})
+                self.assertTrue(result["success"])
+                self.assertEqual(result["data"]["tickets"], [])
+            finally:
+                reset_context(token)
+
+    def test_list_my_open_tickets_requires_verified_customer(self):
+        with Session(self.engine) as db:
+            context = AgentContext(db=db, business_id=1)
+            token = set_context(context)
+            try:
+                result = list_my_open_tickets.invoke({})
+                self.assertFalse(result["success"])
+                self.assertEqual(
+                    result["message"],
+                    "Customer verification is required for this operation.",
+                )
+            finally:
+                reset_context(token)
 
     def test_verified_customer_can_read_only_the_session_customers_appointments(self):
         with Session(self.engine) as db:

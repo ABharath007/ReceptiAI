@@ -139,3 +139,58 @@ def get_open_tickets(
         )
         .all()
     )
+
+
+def close_ticket_for_customer(
+    db: Session,
+    business_id: int,
+    customer_id: int,
+    ticket_id: int,
+    commit: bool = True,
+):
+    validate_business(db, business_id)
+
+    ticket = (
+        db.query(Ticket)
+        .filter(
+            Ticket.id == ticket_id,
+            Ticket.business_id == business_id,
+            Ticket.customer_id == customer_id
+        )
+        .first()
+    )
+
+    if not ticket:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    ticket.status = "CLOSED"
+
+    if commit:
+        db.commit()
+        db.refresh(ticket)
+    else:
+        db.flush()
+
+    return ticket
+
+
+def get_open_tickets_for_customer(
+    db: Session,
+    business_id: int,
+    customer_id: int,
+):
+    validate_business(db, business_id)
+
+    return (
+        db.query(Ticket)
+        .filter(
+            Ticket.business_id == business_id,
+            Ticket.customer_id == customer_id,
+            Ticket.status == "OPEN"
+        )
+        .order_by(Ticket.created_at)
+        .all()
+    )

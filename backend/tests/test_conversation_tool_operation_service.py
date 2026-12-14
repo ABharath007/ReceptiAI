@@ -20,6 +20,9 @@ from app.models.conversation_session import ConversationSession
 from app.models.conversation_tool_operation import ConversationToolOperation
 from app.models.conversation_turn import ConversationTurn
 from app.models.customer import Customer
+from app.models.appointment import Appointment
+from app.models.ticket import Ticket
+from app.ai.tools import close_ticket
 from app.services.conversation_tool_operation_service import (
     persist_tool_call_batch,
     recover_pending_tool_operations,
@@ -47,6 +50,8 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
                 ConversationTurn.__table__,
                 ConversationToolOperation.__table__,
                 ConversationMessage.__table__,
+                Appointment.__table__,
+                Ticket.__table__,
             ],
         )
         self.session_factory = sessionmaker(
@@ -605,6 +610,163 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
             [message.tool_call_id for message in decode_history(events)[1:]],
             ["provider-call-1", "provider-call-2"],
         )
+
+    def _close_ticket_context(self, db, *, customer_id):
+        customer = Customer(
+            id=customer_id,
+            business_id=1,
+            name="Ticket Owner",
+            phone="+15550000000",
+        )
+        db.add(customer)
+        db.flush()
+        session = db.get(ConversationSession, self.session_id)
+        session.customer_id = customer_id
+        session.customer_verified_at = datetime.now(timezone.utc)
+        session.verified_phone_hash = "v" * 64
+        session.expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
+        ticket = Ticket(
+            business_id=1,
+            customer_id=customer_id,
+            subject="Open issue",
+            description="Needs attention",
+            status="OPEN",
+            priority="MEDIUM",
+        )
+        db.add(ticket)
+        db.flush()
+        db.commit()
+        context = AgentContext(
+            db=Session(self.engine),
+            business_id=1,
+            channel="web",
+            customer_id=customer_id,
+            customer_verified=True,
+            verified_phone_hash="v" * 64,
+            session_id=self.session_id,
+            turn_claim=self.claim,
+            operation_session_factory=self.session_factory,
+        )
+        return context, ticket.id
+
+    def _execute_close_ticket_tool(self, request):
+        result = close_ticket.invoke(
+            {"ticket_id": request.tool_call["args"]["ticket_id"]}
+        )
+        return ToolMessage(
+            content=json.dumps(result),
+            tool_call_id=request.tool_call["id"],
+            name=request.tool_call["name"],
+            status="success" if result.get("success") else "error",
+        )
+
+    def test_close_ticket_executes_and_replays_through_operation_ledger(self):
+        with Session(self.engine) as db:
+            context, ticket_id = self._close_ticket_context(db, customer_id=10)
+        call = {
+            "id": "close-call-1",
+            "name": "close_ticket",
+            "args": {"ticket_id": ticket_id},
+            "type": "tool_call",
+        }
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db,
+                self.claim,
+                AIMessage(content="", tool_calls=[call]),
+            )
+
+        token = set_context(context)
+        try:
+            result = wrap_tool_call(
+                self._request(call),
+                self._execute_close_ticket_tool,
+            )
+            self.assertEqual(result.status, "success")
+            replay_attempts = []
+
+            def unexpected_execute(request):
+                replay_attempts.append(request)
+                raise AssertionError("Replay must not re-execute the tool.")
+
+            replay = wrap_tool_call(
+                self._request(call),
+                unexpected_execute,
+            )
+        finally:
+            reset_context(token)
+            context.db.close()
+
+        self.assertEqual(replay.status, "success")
+        self.assertEqual(replay_attempts, [])
+        with Session(self.engine) as db:
+            self.assertEqual(db.get(Ticket, ticket_id).status, "CLOSED")
+            operation = db.scalar(select(ConversationToolOperation))
+            self.assertEqual(operation.status, "succeeded")
+            self.assertEqual(operation.result_entity_type, "ticket")
+            self.assertEqual(operation.result_entity_id, str(ticket_id))
+            self.assertEqual(
+                operation.result_snapshot["data"]["status"], "CLOSED"
+            )
+            events = db.scalars(
+                select(ConversationMessage)
+                .where(ConversationMessage.event_type == "tool_result")
+                .order_by(ConversationMessage.sequence_no)
+            ).all()
+            self.assertEqual(len(events), 1)
+
+    def test_close_ticket_rejects_other_customers_ticket_through_ledger(self):
+        with Session(self.engine) as db:
+            context, other_ticket_id = self._close_ticket_context(
+                db, customer_id=10
+            )
+            intruder = Customer(
+                business_id=1,
+                name="Other Customer",
+                phone="+15559999999",
+            )
+            db.add(intruder)
+            db.flush()
+            foreign_ticket = Ticket(
+                business_id=1,
+                customer_id=intruder.id,
+                subject="Not yours",
+                description="Other customer ticket",
+                status="OPEN",
+                priority="LOW",
+            )
+            db.add(foreign_ticket)
+            db.commit()
+            foreign_ticket_id = foreign_ticket.id
+        call = {
+            "id": "close-call-2",
+            "name": "close_ticket",
+            "args": {"ticket_id": foreign_ticket_id},
+            "type": "tool_call",
+        }
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db,
+                self.claim,
+                AIMessage(content="", tool_calls=[call]),
+            )
+
+        token = set_context(context)
+        try:
+            result = wrap_tool_call(
+                self._request(call),
+                self._execute_close_ticket_tool,
+            )
+        finally:
+            reset_context(token)
+            context.db.close()
+
+        self.assertEqual(result.status, "error")
+        with Session(self.engine) as db:
+            self.assertEqual(db.get(Ticket, foreign_ticket_id).status, "OPEN")
+            self.assertEqual(db.get(Ticket, other_ticket_id).status, "OPEN")
+            operation = db.scalar(select(ConversationToolOperation))
+            self.assertEqual(operation.status, "failed")
 
 
 if __name__ == "__main__":

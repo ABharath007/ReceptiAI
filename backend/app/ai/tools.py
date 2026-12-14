@@ -45,8 +45,9 @@ from app.services.appointment_service import (
 
 from app.services.ticket_service import (
     create_ticket,
-    close_ticket as close_ticket_service,
+    close_ticket_for_customer,
     get_open_tickets,
+    get_open_tickets_for_customer,
 )
 from app.services.customer_verification_service import normalize_phone, verified_phone_digest
 
@@ -788,15 +789,21 @@ def close_ticket(
     ticket_id: int,
 ):
     """
-    Close a ticket belonging to the current business.
+    Close a support ticket belonging to the current customer.
     """
 
     context = get_context()
 
+    if not _verified_customer(context):
+        return tool_failure(
+            message="Customer verification is required for this operation."
+        )
+
     try:
-        ticket = close_ticket_service(
+        ticket = close_ticket_for_customer(
             db=context.db,
             business_id=context.business_id,
+            customer_id=context.customer_id,
             ticket_id=ticket_id,
             commit=not context.operation_transaction_managed,
         )
@@ -827,6 +834,48 @@ def list_open_tickets():
         if not tickets:
             return tool_success(
                 message="There are no open tickets.",
+                data={
+                    "tickets": []
+                },
+            )
+
+        return tool_success(
+            message=f"Found {len(tickets)} open ticket(s).",
+            data={
+                "tickets": [
+                    serialize_ticket(ticket)
+                    for ticket in tickets
+                ]
+            },
+        )
+
+    except Exception as exc:
+        return _handle_tool_error(context, exc)
+
+
+@tool
+def list_my_open_tickets():
+    """
+    List open support tickets belonging to the current customer.
+    """
+
+    context = get_context()
+
+    if not _verified_customer(context):
+        return tool_failure(
+            message="Customer verification is required for this operation."
+        )
+
+    try:
+        tickets = get_open_tickets_for_customer(
+            db=context.db,
+            business_id=context.business_id,
+            customer_id=context.customer_id,
+        )
+
+        if not tickets:
+            return tool_success(
+                message="You have no open support tickets.",
                 data={
                     "tickets": []
                 },

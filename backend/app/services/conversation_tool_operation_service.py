@@ -51,6 +51,7 @@ _SAFE_ARGUMENT_FIELDS = {
     "reschedule_my_appointment": {"appointment_id"},
     "raise_ticket": {"appointment_id", "priority"},
     "close_ticket": {"ticket_id"},
+    "list_my_open_tickets": set(),
 }
 _ENTITY_TYPES = {
     "book_appointment": "appointment",
