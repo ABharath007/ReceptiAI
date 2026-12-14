@@ -4,11 +4,12 @@ from datetime import date, time, datetime, timedelta
 
 from app.models.business import Business
 from app.models.customer import Customer
-from app.models.resource import Resource
-from app.models.service import Service
 from app.models.resource_service import ResourceService
+from app.models.service import Service
 from app.models.appointment import Appointment
+from app.models.appointment_service import AppointmentService
 
+from app.services.appointment_concurrency import lock_resource_for_update
 from app.services.scheduling_service import get_available_slots
 from app.services.status_history_service import create_status_history
 
@@ -51,20 +52,13 @@ def create_booking(
             detail="Customer not found"
         )
 
-    resource = (
-        db.query(Resource)
-        .filter(
-            Resource.id == resource_id,
-            Resource.business_id == business_id,
-        )
-        .first()
+    # Serialize all schedule mutations for this resource before checking
+    # availability so a concurrent booking cannot pass the same check.
+    lock_resource_for_update(
+        db,
+        resource_id=resource_id,
+        business_id=business_id,
     )
-
-    if not resource:
-        raise HTTPException(
-            status_code=404,
-            detail="Resource not found"
-        )
 
     service = (
         db.query(Service)
@@ -131,6 +125,13 @@ def create_booking(
 
     db.add(appointment)
     db.flush()
+
+    db.add(
+        AppointmentService(
+            appointment_id=appointment.id,
+            service_id=service_id,
+        )
+    )
 
     create_status_history(
         db=db,

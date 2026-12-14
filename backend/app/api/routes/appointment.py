@@ -5,9 +5,6 @@ from app.database.database import get_db
 from app.api.dependencies import assert_business_access, get_user_business_ids, get_current_user
 
 from app.models.appointment import Appointment
-from app.models.business import Business
-from app.models.customer import Customer
-from app.models.resource import Resource
 from app.models.user import User
 
 from app.schemas.appointment import (
@@ -16,7 +13,7 @@ from app.schemas.appointment import (
     AppointmentResponse
 )
 from app.services.booking_service import create_booking
-from app.services.appointment_service import update_appointment_status
+from app.services.appointment_service import admin_update_appointment
 
 router = APIRouter(
     prefix="/appointments",
@@ -93,67 +90,32 @@ def update_appointment(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    appointment = (
+    existing = (
         db.query(Appointment)
-        .with_for_update()
-        .filter(
-            Appointment.id == appointment_id
-        )
+        .filter(Appointment.id == appointment_id)
         .first()
     )
 
-    if not appointment:
+    if not existing:
         raise HTTPException(
             status_code=404,
             detail="Appointment not found"
         )
-    assert_business_access(db, user_id=current_user.id, business_id=appointment.business_id)
+    assert_business_access(db, user_id=current_user.id, business_id=existing.business_id)
     assert_business_access(db, user_id=current_user.id, business_id=appointment_data.business_id)
 
-    customer = (
-        db.query(Customer)
-        .with_for_update()
-        .filter(
-            Customer.id == appointment_data.customer_id,
-            Customer.business_id == appointment_data.business_id,
-        )
-        .first()
+    return admin_update_appointment(
+        db,
+        appointment_id=appointment_id,
+        business_id=appointment_data.business_id,
+        customer_id=appointment_data.customer_id,
+        resource_id=appointment_data.resource_id,
+        appointment_date=appointment_data.appointment_date,
+        start_time=appointment_data.start_time,
+        end_time=appointment_data.end_time,
+        status=appointment_data.status,
+        special_notes=appointment_data.special_notes,
     )
-    if customer is None:
-        raise HTTPException(status_code=404, detail="Customer not found")
-
-    resource = (
-        db.query(Resource)
-        .with_for_update()
-        .filter(
-            Resource.id == appointment_data.resource_id,
-            Resource.business_id == appointment_data.business_id,
-        )
-        .first()
-    )
-    if resource is None:
-        raise HTTPException(status_code=404, detail="Resource not found")
-
-    if appointment.status != appointment_data.status:
-        appointment = update_appointment_status(db=db, appointment_id=appointment_id, new_status=appointment_data.status)
-
-    appointment.business_id = appointment_data.business_id
-    appointment.customer_id = appointment_data.customer_id
-    appointment.resource_id = appointment_data.resource_id
-    appointment.appointment_date = appointment_data.appointment_date
-    appointment.start_time = appointment_data.start_time
-    appointment.end_time = appointment_data.end_time
-    appointment.status = appointment_data.status
-    appointment.special_notes = appointment_data.special_notes
-
-    try:
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    db.refresh(appointment)
-
-    return appointment
 
 @router.delete(
     "/{appointment_id}"

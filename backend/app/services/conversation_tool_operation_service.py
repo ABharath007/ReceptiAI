@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai.context_manager import get_context, reset_context, set_context
 from app.models.appointment import Appointment
+from app.models.appointment_service import AppointmentService
 from app.models.customer import Customer
 from app.models.resource_service import ResourceService
 from app.models.service import Service
@@ -774,6 +775,18 @@ def _booking_service_linkage_exists(
     )
     if service_exists is None:
         return False
+
+    # New bookings persist an explicit appointment_services link; verify it.
+    linked_service_ids = db.scalars(
+        select(AppointmentService.service_id).where(
+            AppointmentService.appointment_id == appointment.id
+        )
+    ).all()
+    if linked_service_ids:
+        return service_id in linked_service_ids
+
+    # Legacy appointments have no appointment_services rows; fall back to
+    # the resource_services capability check rather than fabricating links.
     return (
         db.scalar(
             select(ResourceService.id).where(

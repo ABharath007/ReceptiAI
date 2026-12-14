@@ -15,16 +15,19 @@ from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 
 from app.database.base import Base
+from app.models.appointment import Appointment
 from app.models.business import Business
 from app.models.conversation_session import ConversationSession
 from app.models.customer import Customer
+from app.models.resource import Resource
+from app.models.service import Service
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_CONFIG_PATH = BACKEND_ROOT / "alembic.ini"
 PREVIOUS_REVISION = "20261210_06"
 BASE_REVISION = "20261211_07"
-CURRENT_REVISION = "20261214_10"
+CURRENT_REVISION = "20261214_11"
 
 
 def _assert_dbapi_scope(dbapi_connection, expected_schema):
@@ -114,8 +117,25 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                     tables=[
                         Business.__table__,
                         Customer.__table__,
+                        Resource.__table__,
+                        Service.__table__,
+                        Appointment.__table__,
                         ConversationSession.__table__,
                     ],
+                )
+                # appointment_services predates the migration chain; create it
+                # in its pre-20261214_11 shape so the migration adds the
+                # service-link uniqueness constraint itself.
+                connection.exec_driver_sql(
+                    """
+                    CREATE TABLE appointment_services (
+                        id SERIAL PRIMARY KEY,
+                        appointment_id INTEGER NOT NULL
+                            REFERENCES appointments(id),
+                        service_id INTEGER NOT NULL
+                            REFERENCES services(id)
+                    )
+                    """
                 )
                 connection.exec_driver_sql(
                     """
@@ -463,6 +483,34 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                 message_indexes,
             )
 
+            exclusion_exists = connection.execute(
+                text(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM pg_constraint AS con "
+                    "JOIN pg_class AS tbl ON tbl.oid = con.conrelid "
+                    "JOIN pg_namespace AS ns ON ns.oid = tbl.relnamespace "
+                    "WHERE ns.nspname = :schema_name "
+                    "AND tbl.relname = 'appointments' "
+                    "AND con.conname = 'excl_appointments_booked_no_overlap')"
+                ),
+                {"schema_name": self.test_schema},
+            ).scalar_one()
+            self.assertTrue(exclusion_exists)
+            link_unique_exists = connection.execute(
+                text(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM pg_constraint AS con "
+                    "JOIN pg_class AS tbl ON tbl.oid = con.conrelid "
+                    "JOIN pg_namespace AS ns ON ns.oid = tbl.relnamespace "
+                    "WHERE ns.nspname = :schema_name "
+                    "AND tbl.relname = 'appointment_services' "
+                    "AND con.conname = "
+                    "'uq_appointment_services_appointment_service')"
+                ),
+                {"schema_name": self.test_schema},
+            ).scalar_one()
+            self.assertTrue(link_unique_exists)
+
         self._run_alembic("downgrade", BASE_REVISION)
         self._assert_revision(BASE_REVISION)
         with self.engine.connect() as connection:
@@ -570,6 +618,19 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                 "conversation_tool_operations",
                 inspect(connection).get_table_names(schema=self.test_schema),
             )
+            exclusion_exists = connection.execute(
+                text(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM pg_constraint AS con "
+                    "JOIN pg_class AS tbl ON tbl.oid = con.conrelid "
+                    "JOIN pg_namespace AS ns ON ns.oid = tbl.relnamespace "
+                    "WHERE ns.nspname = :schema_name "
+                    "AND tbl.relname = 'appointments' "
+                    "AND con.conname = 'excl_appointments_booked_no_overlap')"
+                ),
+                {"schema_name": self.test_schema},
+            ).scalar_one()
+            self.assertFalse(exclusion_exists)
 
         self._run_alembic("upgrade", CURRENT_REVISION)
         self._assert_revision(CURRENT_REVISION)

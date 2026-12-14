@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.ai.context_manager import get_context
 from app.database.base import Base
 from app.models.appointment import Appointment
+from app.models.appointment_service import AppointmentService
 from app.models.appointment_status_history import AppointmentStatusHistory
 from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
@@ -73,6 +74,7 @@ class ConversationOrchestratorTests(unittest.TestCase):
                 Service.__table__,
                 ResourceService.__table__,
                 Appointment.__table__,
+                AppointmentService.__table__,
                 AppointmentStatusHistory.__table__,
             ],
         )

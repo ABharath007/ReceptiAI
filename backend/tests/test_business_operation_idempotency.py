@@ -13,6 +13,7 @@ from app.ai.context import AgentContext
 from app.ai.context_manager import get_context, reset_context, set_context
 from app.database.base import Base
 from app.models.appointment import Appointment
+from app.models.appointment_service import AppointmentService
 from app.models.appointment_status_history import AppointmentStatusHistory
 from app.models.business import Business
 from app.models.business_settings import BusinessSettings
@@ -67,6 +68,7 @@ class BusinessOperationIdempotencyTests(unittest.TestCase):
                 ResourceAvailability.__table__,
                 ResourceLeave.__table__,
                 Appointment.__table__,
+                AppointmentService.__table__,
                 AppointmentStatusHistory.__table__,
                 Ticket.__table__,
             ],
