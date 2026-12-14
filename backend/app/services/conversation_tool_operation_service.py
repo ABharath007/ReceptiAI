@@ -279,6 +279,24 @@ def _tool_calls(message: AIMessage) -> list[dict[str, Any]]:
     return normalized
 
 
+def _assistant_message_text(message: AIMessage) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") not in {"text", "output_text"}:
+                continue
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+        return "".join(parts)
+    return ""
+
+
 def persist_tool_call_batch(
     db: Session,
     claim: ConversationTurnClaim,
@@ -416,7 +434,7 @@ def persist_tool_call_batch(
                 business_id=claim.business_id,
                 session_id=active_session.id,
                 sender="assistant",
-                message="",
+                message=_assistant_message_text(message),
                 event_type="tool_call",
                 tool_calls=safe_calls,
                 event_data={

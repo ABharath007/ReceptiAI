@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.ai.context import AgentContext
 from app.ai.context_manager import get_context, reset_context, set_context
-from app.ai.history_codec import decode_history
+from app.ai.history_codec import decode_history, encode_messages
 from app.database.base import Base
 from app.models.business import Business
 from app.models.conversation_message import ConversationMessage
@@ -767,6 +767,137 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
             self.assertEqual(db.get(Ticket, other_ticket_id).status, "OPEN")
             operation = db.scalar(select(ConversationToolOperation))
             self.assertEqual(operation.status, "failed")
+
+    def _tool_call_events(self, db):
+        return db.scalars(
+            select(ConversationMessage)
+            .where(ConversationMessage.event_type == "tool_call")
+            .order_by(ConversationMessage.sequence_no)
+        ).all()
+
+    def _persist_ai_message(self, message):
+        with Session(self.engine) as db:
+            persist_tool_call_batch(db, self.claim, message)
+
+    def test_tool_call_event_preserves_string_assistant_text(self):
+        self._persist_ai_message(
+            AIMessage(
+                content="Let me check available slots for you.",
+                tool_calls=[self._call()],
+            )
+        )
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(
+                events[0].message, "Let me check available slots for you."
+            )
+            self.assertEqual(events[0].sender, "assistant")
+
+    def test_tool_call_event_preserves_text_with_multiple_calls(self):
+        calls = [self._call("call-a"), self._call("call-b")]
+        self._persist_ai_message(
+            AIMessage(content="Checking two things.", tool_calls=calls)
+        )
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].message, "Checking two things.")
+            self.assertEqual(len(events[0].tool_calls), 2)
+
+    def test_tool_call_event_without_text_stays_empty(self):
+        self._persist_ai_message(AIMessage(content="", tool_calls=[self._call()]))
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].message, "")
+
+    def test_structured_content_keeps_only_text_blocks(self):
+        self._persist_ai_message(
+            AIMessage(
+                content=[
+                    {"type": "text", "text": "Here are your options. "},
+                    {"type": "reasoning", "text": "hidden chain-of-thought"},
+                    {"type": "output_text", "text": "Done."},
+                    {"type": "tool_use", "id": "x"},
+                    "malformed-block",
+                    {"type": "text"},
+                    {"type": "text", "text": 123},
+                ],
+                tool_calls=[self._call()],
+            )
+        )
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].message, "Here are your options. Done.")
+            self.assertNotIn("hidden", events[0].message)
+            self.assertNotIn("reasoning", json.dumps(events[0].event_data or {}))
+
+    def test_persisted_tool_call_text_round_trips_through_codec(self):
+        call = self._call()
+        self._persist_ai_message(
+            AIMessage(content="Checking now.", tool_calls=[call])
+        )
+        result = self._execute(request=self._request(call))
+        self.assertEqual(result.status, "success")
+        with Session(self.engine) as db:
+            events = db.scalars(
+                select(ConversationMessage).order_by(
+                    ConversationMessage.sequence_no
+                )
+            ).all()
+            messages = decode_history(events)
+        self.assertEqual(len(messages), 2)
+        self.assertIsInstance(messages[0], AIMessage)
+        self.assertEqual(messages[0].content, "Checking now.")
+        self.assertEqual(messages[0].tool_calls[0]["id"], call["id"])
+        self.assertEqual(messages[1].tool_call_id, call["id"])
+
+        reencoded = encode_messages(messages, turn_id=self.turn_id)
+        self.assertEqual(reencoded[0]["event_type"], "tool_call")
+        self.assertEqual(reencoded[0]["message"], "Checking now.")
+        self.assertEqual(reencoded[1]["event_type"], "tool_result")
+
+    def test_legacy_empty_tool_call_events_still_decode(self):
+        self._persist_call()
+        result = self._execute()
+        self.assertEqual(result.status, "success")
+        with Session(self.engine) as db:
+            events = db.scalars(
+                select(ConversationMessage).order_by(
+                    ConversationMessage.sequence_no
+                )
+            ).all()
+            messages = decode_history(events)
+        self.assertEqual(messages[0].content, "")
+        self.assertTrue(messages[0].tool_calls)
+
+    def test_retry_with_same_call_ids_does_not_duplicate_event_or_text(self):
+        message = AIMessage(
+            content="Same text.", tool_calls=[self._call()]
+        )
+        self._persist_ai_message(message)
+        self._persist_ai_message(message)
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].message, "Same text.")
+
+    def test_retry_with_new_call_ids_appends_separate_event_with_own_text(self):
+        self._persist_ai_message(
+            AIMessage(content="First attempt.", tool_calls=[self._call("call-1")])
+        )
+        self._persist_ai_message(
+            AIMessage(content="Second attempt.", tool_calls=[self._call("call-2")])
+        )
+        with Session(self.engine) as db:
+            events = self._tool_call_events(db)
+            self.assertEqual(len(events), 2)
+            self.assertEqual(
+                [event.message for event in events],
+                ["First attempt.", "Second attempt."],
+            )
 
 
 if __name__ == "__main__":
