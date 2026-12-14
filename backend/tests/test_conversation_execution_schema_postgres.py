@@ -24,7 +24,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_CONFIG_PATH = BACKEND_ROOT / "alembic.ini"
 PREVIOUS_REVISION = "20261210_06"
 BASE_REVISION = "20261211_07"
-CURRENT_REVISION = "20261211_09"
+CURRENT_REVISION = "20261214_10"
 
 
 def _assert_dbapi_scope(dbapi_connection, expected_schema):
@@ -298,6 +298,10 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                     "error_code",
                     "result_entity_type",
                     "result_entity_id",
+                    "business_operation_key",
+                    "canonical_request",
+                    "result_snapshot",
+                    "tool_call_refs",
                 },
             )
             message_columns = {
@@ -366,6 +370,10 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                 "uq_conversation_tool_operations_session_turn_id",
                 {constraint.get("name") for constraint in operation_uniques},
             )
+            self.assertIn(
+                "uq_conversation_tool_operations_turn_business_key",
+                {constraint.get("name") for constraint in operation_uniques},
+            )
             operation_checks = inspector.get_check_constraints(
                 "conversation_tool_operations",
                 schema=self.test_schema,
@@ -381,6 +389,7 @@ class ConversationExecutionPostgreSQLMigrationTests(unittest.TestCase):
                     "ck_conversation_tool_operations_attempt_count_nonnegative",
                     "ck_conversation_tool_operations_result_reference_pair",
                     "ck_conversation_tool_operations_terminal_timestamp",
+                    "ck_conversation_tool_operations_business_key_length",
                 },
             )
             operation_foreign_keys = inspector.get_foreign_keys(

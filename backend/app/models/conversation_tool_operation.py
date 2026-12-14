@@ -5,6 +5,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    JSON,
     String,
     UniqueConstraint,
 )
@@ -47,6 +48,10 @@ class ConversationToolOperation(Base):
     error_code = Column(String(64), nullable=True)
     result_entity_type = Column(String(64), nullable=True)
     result_entity_id = Column(String(64), nullable=True)
+    business_operation_key = Column(String(64), nullable=True)
+    canonical_request = Column(JSON, nullable=True)
+    result_snapshot = Column(JSON, nullable=True)
+    tool_call_refs = Column(JSON, nullable=True)
 
     __table_args__ = (
         ForeignKeyConstraint(
@@ -74,6 +79,11 @@ class ConversationToolOperation(Base):
             "id",
             name="uq_conversation_tool_operations_session_turn_id",
         ),
+        UniqueConstraint(
+            "turn_id",
+            "business_operation_key",
+            name="uq_conversation_tool_operations_turn_business_key",
+        ),
         CheckConstraint(
             "status IN ('pending', 'running', 'succeeded', 'failed', 'uncertain')",
             name="ck_conversation_tool_operations_status",
@@ -89,6 +99,10 @@ class ConversationToolOperation(Base):
         CheckConstraint(
             "length(argument_hash) = 64",
             name="ck_conversation_tool_operations_argument_hash_length",
+        ),
+        CheckConstraint(
+            "business_operation_key IS NULL OR length(business_operation_key) = 64",
+            name="ck_conversation_tool_operations_business_key_length",
         ),
         CheckConstraint(
             "claim_fencing_token IS NULL OR claim_fencing_token >= 1",

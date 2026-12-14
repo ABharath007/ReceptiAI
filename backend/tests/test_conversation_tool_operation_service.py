@@ -412,10 +412,14 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
             customer = Customer(
                 business_id=1,
                 name="Reconciled Customer",
-                phone="+15551112222",
+                phone="+15550000000",
             )
             db.add(customer)
             db.flush()
+            session = db.get(ConversationSession, self.session_id)
+            session.customer_id = customer.id
+            session.customer_verified_at = datetime.now(timezone.utc)
+            session.verified_phone_hash = "c" * 64
             operation = db.scalar(select(ConversationToolOperation))
             operation.status = "uncertain"
             operation.result_entity_type = "customer"
@@ -487,7 +491,7 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
             customer = Customer(
                 business_id=1,
                 name="Verified Customer",
-                phone="+15553334444",
+                phone="+15550000000",
             )
             db.add(customer)
             db.flush()

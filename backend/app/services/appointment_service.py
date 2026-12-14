@@ -35,16 +35,19 @@ def get_customer_appointment(
     business_id: int,
     customer_id: int,
     appointment_id: int,
+    for_update: bool = False,
 ):
-    appointment = (
+    query = (
         db.query(Appointment)
         .filter(
             Appointment.id == appointment_id,
             Appointment.business_id == business_id,
             Appointment.customer_id == customer_id,
         )
-        .first()
     )
+    if for_update:
+        query = query.with_for_update()
+    appointment = query.first()
 
     if not appointment:
         raise HTTPException(
@@ -106,6 +109,7 @@ def cancel_customer_appointment(
         business_id=business_id,
         customer_id=customer_id,
         appointment_id=appointment_id,
+        for_update=True,
     )
 
     if appointment.status != "BOOKED":
@@ -149,6 +153,7 @@ def reschedule_customer_appointment(
         business_id=business_id,
         customer_id=customer_id,
         appointment_id=appointment_id,
+        for_update=True,
     )
 
     if appointment.status != "BOOKED":

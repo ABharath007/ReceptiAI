@@ -3,7 +3,7 @@ import json
 import logging
 import re
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -15,11 +15,16 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.ai.context_manager import get_context, reset_context, set_context
 from app.models.appointment import Appointment
 from app.models.customer import Customer
+from app.models.resource_service import ResourceService
+from app.models.service import Service
 from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
 from app.models.ticket import Ticket
 from app.models.conversation_tool_operation import ConversationToolOperation
 from app.models.conversation_turn import ConversationTurn
+from app.services.business_operation_canonicalization import (
+    canonicalize_business_operation,
+)
 from app.services.conversation_service import append_conversation_event_in_transaction
 from app.services.conversation_turn_service import (
     ConversationTurnClaim,
@@ -52,11 +57,7 @@ _ENTITY_TYPES = {
     "reschedule_my_appointment": "appointment",
     "create_customer": "customer",
     "raise_ticket": "ticket",
-}
-_RECONCILABLE_ENTITIES = {
-    ("book_appointment", "appointment"): Appointment,
-    ("create_customer", "customer"): Customer,
-    ("raise_ticket", "ticket"): Ticket,
+    "close_ticket": "ticket",
 }
 _SAFE_ERROR_CODE = re.compile(r"[a-z0-9_]{1,64}\Z")
 
@@ -127,6 +128,127 @@ def _redact_arguments(tool_name: str, arguments: dict[str, Any]) -> dict[str, An
     return safe_arguments
 
 
+def _call_refs(operation: ConversationToolOperation) -> list[dict[str, Any]]:
+    refs = operation.tool_call_refs
+    if isinstance(refs, list) and refs:
+        return [ref for ref in refs if isinstance(ref, dict)]
+    if operation.tool_call_id:
+        return [
+            {
+                "tool_call_id": operation.tool_call_id,
+                "argument_hash": operation.argument_hash,
+                "operation_key": operation.operation_key,
+            }
+        ]
+    return []
+
+
+def _ref_for_call(
+    operation: ConversationToolOperation,
+    tool_call_id: str,
+) -> dict[str, Any] | None:
+    for ref in _call_refs(operation):
+        if ref.get("tool_call_id") == tool_call_id:
+            return ref
+    return None
+
+
+def _append_call_ref(
+    operation: ConversationToolOperation,
+    *,
+    tool_call_id: str,
+    argument_hash: str,
+    operation_key: str,
+) -> None:
+    refs = _call_refs(operation)
+    if any(ref.get("tool_call_id") == tool_call_id for ref in refs):
+        return
+    refs.append(
+        {
+            "tool_call_id": tool_call_id,
+            "argument_hash": argument_hash,
+            "operation_key": operation_key,
+        }
+    )
+    operation.tool_call_refs = refs
+
+
+def _operation_for_call(
+    db: Session,
+    *,
+    turn_id: str,
+    tool_call_id: str,
+) -> ConversationToolOperation | None:
+    operation = db.scalar(
+        select(ConversationToolOperation)
+        .where(
+            ConversationToolOperation.turn_id == turn_id,
+            ConversationToolOperation.tool_call_id == tool_call_id,
+        )
+        .with_for_update()
+    )
+    if operation is not None:
+        return operation
+    operations = db.scalars(
+        select(ConversationToolOperation)
+        .where(ConversationToolOperation.turn_id == turn_id)
+        .with_for_update()
+    ).all()
+    for candidate in operations:
+        if _ref_for_call(candidate, tool_call_id) is not None:
+            return candidate
+    return None
+
+
+def _business_operation_key(tool_name: str, canonical_request: dict | None) -> str | None:
+    if canonical_request is None:
+        return None
+    fingerprint = canonical_request.get("fingerprint")
+    if not isinstance(fingerprint, dict):
+        return None
+    return hashlib.sha256(
+        f"v1\0{tool_name}\0{_canonical_json(fingerprint)}".encode("utf-8")
+    ).hexdigest()
+
+
+def _validate_operation_call(
+    operation: ConversationToolOperation,
+    *,
+    tool_name: str,
+    argument_hash: str,
+    operation_key: str,
+    tool_call_id: str,
+) -> None:
+    if operation.tool_name != tool_name:
+        raise HTTPException(
+            status_code=409,
+            detail="Tool operation does not match its durable claim.",
+        )
+    ref = _ref_for_call(operation, tool_call_id)
+    if ref is not None:
+        if (
+            ref.get("argument_hash") != argument_hash
+            or ref.get("operation_key") != operation_key
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A tool-call ID was reused with different content.",
+            )
+        return
+    if operation.tool_call_id == tool_call_id:
+        if operation.argument_hash != argument_hash:
+            raise HTTPException(
+                status_code=409,
+                detail="A tool-call ID was reused with different content.",
+            )
+        return
+    if operation.argument_hash != argument_hash:
+        raise HTTPException(
+            status_code=409,
+            detail="Tool operation does not match its durable claim.",
+        )
+
+
 def _tool_calls(message: AIMessage) -> list[dict[str, Any]]:
     calls = message.tool_calls
     if not isinstance(calls, list) or not calls:
@@ -171,18 +293,35 @@ def persist_tool_call_batch(
                 argument_hash = hashlib.sha256(
                     _canonical_json(call["args"]).encode("utf-8")
                 ).hexdigest()
-                existing = db.scalar(
-                    select(ConversationToolOperation)
-                    .where(
-                        ConversationToolOperation.turn_id == claim.turn_id,
-                        ConversationToolOperation.tool_call_id == call["id"],
-                    )
-                    .with_for_update()
-                )
                 operation_key = hashlib.sha256(
                     f"{call['name']}\0{argument_hash}".encode("utf-8")
                 ).hexdigest()
-                if existing is None:
+                canonical_request = canonicalize_business_operation(
+                    db,
+                    business_id=claim.business_id,
+                    session_id=claim.session_id,
+                    tool_name=call["name"],
+                    arguments=call["args"],
+                )
+                business_operation_key = _business_operation_key(
+                    call["name"],
+                    canonical_request,
+                )
+
+                existing = _operation_for_call(
+                    db,
+                    turn_id=claim.turn_id,
+                    tool_call_id=call["id"],
+                )
+                if existing is not None:
+                    _validate_operation_call(
+                        existing,
+                        tool_name=call["name"],
+                        argument_hash=argument_hash,
+                        operation_key=operation_key,
+                        tool_call_id=call["id"],
+                    )
+                else:
                     existing = db.scalar(
                         select(ConversationToolOperation)
                         .where(
@@ -191,8 +330,7 @@ def persist_tool_call_batch(
                         )
                         .with_for_update()
                     )
-                if existing is not None:
-                    if (
+                    if existing is not None and (
                         existing.tool_name != call["name"]
                         or existing.argument_hash != argument_hash
                     ):
@@ -200,6 +338,29 @@ def persist_tool_call_batch(
                             status_code=409,
                             detail="A tool-call ID was reused with different content.",
                         )
+                    if existing is None and business_operation_key is not None:
+                        existing = db.scalar(
+                            select(ConversationToolOperation)
+                            .where(
+                                ConversationToolOperation.turn_id == claim.turn_id,
+                                ConversationToolOperation.business_operation_key
+                                == business_operation_key,
+                            )
+                            .with_for_update()
+                        )
+                        if existing is not None and existing.tool_name != call["name"]:
+                            raise HTTPException(
+                                status_code=409,
+                                detail="A tool-call ID was reused with different content.",
+                            )
+
+                if existing is not None:
+                    _append_call_ref(
+                        existing,
+                        tool_call_id=call["id"],
+                        argument_hash=argument_hash,
+                        operation_key=operation_key,
+                    )
                     operation_refs.append(
                         {"tool_call_id": call["id"], "operation_id": existing.id}
                     )
@@ -219,6 +380,16 @@ def persist_tool_call_batch(
                         claim_fencing_token=claim.fencing_token,
                         attempt_count=0,
                         status="pending",
+                        business_operation_key=business_operation_key,
+                        canonical_request=canonical_request,
+                        result_snapshot=None,
+                        tool_call_refs=[
+                            {
+                                "tool_call_id": call["id"],
+                                "argument_hash": argument_hash,
+                                "operation_key": operation_key,
+                            }
+                        ],
                         created_at=_database_now(db),
                         updated_at=_database_now(db),
                     )
@@ -295,8 +466,11 @@ def _stored_tool_message(
     )
     if event is None:
         return None
+    content = event.message
+    if isinstance(operation.result_snapshot, dict):
+        content = _canonical_json(operation.result_snapshot)
     return ToolMessage(
-        content=event.message,
+        content=content,
         tool_call_id=event.tool_call_id or tool_call_id,
         name=event.tool_name or operation.tool_name,
         status="error" if event.event_type == "tool_error" else "success",
@@ -319,58 +493,508 @@ def _operation_entity_reference(
     return entity_type, str(entity_id)[:64]
 
 
-def _authoritative_result_reference(
-    db: Session,
-    operation: ConversationToolOperation,
-) -> tuple[str, str] | None:
-    if (
-        operation.tool_name == "create_customer"
-        and operation.result_entity_type is None
-        and operation.result_entity_id is None
-    ):
-        customer_id = db.scalar(
-            select(ConversationSession.customer_id)
-            .where(
-                ConversationSession.id == operation.session_id,
-                ConversationSession.business_id == operation.business_id,
-                ConversationSession.customer_id.is_not(None),
-                ConversationSession.customer_verified_at.is_not(None),
-                ConversationSession.verified_phone_hash.is_not(None),
-            )
-            .with_for_update()
-        )
-        if customer_id is None:
-            return None
-        customer_exists = db.scalar(
-            select(Customer.id)
-            .where(
-                Customer.id == customer_id,
-                Customer.business_id == operation.business_id,
-            )
-            .with_for_update()
-        )
-        if customer_exists is not None:
-            return "customer", str(customer_exists)
+def _stored_text_hash(value: Any) -> str | None:
+    if value is None:
         return None
+    if not isinstance(value, str):
+        return None
+    return hashlib.sha256(value.strip().encode("utf-8")).hexdigest()
 
-    model = _RECONCILABLE_ENTITIES.get(
-        (operation.tool_name, operation.result_entity_type)
-    )
-    if model is None or operation.result_entity_id is None:
+
+def _canonical_request_args(operation: ConversationToolOperation) -> dict[str, Any]:
+    canonical_request = operation.canonical_request
+    if not isinstance(canonical_request, dict):
+        return {}
+    request = canonical_request.get("request")
+    if not isinstance(request, dict):
+        return {}
+    args = request.get("args")
+    return args if isinstance(args, dict) else {}
+
+
+def _canonical_expected(operation: ConversationToolOperation) -> dict[str, Any]:
+    canonical_request = operation.canonical_request
+    if not isinstance(canonical_request, dict):
+        return {}
+    request = canonical_request.get("request")
+    if not isinstance(request, dict):
+        return {}
+    expected = request.get("expected")
+    return expected if isinstance(expected, dict) else {}
+
+
+def _parse_iso_date(value: Any) -> date | None:
+    if not isinstance(value, str):
         return None
     try:
-        entity_id = int(operation.result_entity_id)
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _parse_iso_time(value: Any) -> time | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return time.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _entity_id(operation: ConversationToolOperation) -> int | None:
+    if operation.result_entity_id is None:
+        return None
+    try:
+        return int(operation.result_entity_id)
     except (TypeError, ValueError):
         return None
-    found_id = db.scalar(
-        select(model.id).where(
-            model.id == entity_id,
-            model.business_id == operation.business_id,
-        ).with_for_update()
-    )
-    if found_id is None:
+
+
+def _verified_session_customer_id(
+    session: ConversationSession,
+    operation: ConversationToolOperation,
+) -> int | None:
+    if (
+        session.id != operation.session_id
+        or session.business_id != operation.business_id
+        or session.customer_id is None
+        or session.customer_verified_at is None
+        or not session.verified_phone_hash
+    ):
         return None
-    return str(operation.result_entity_type), str(found_id)
+    return session.customer_id
+
+
+def _load_appointment(
+    db: Session,
+    operation: ConversationToolOperation,
+) -> Appointment | None:
+    entity_id = _entity_id(operation)
+    if entity_id is None:
+        return None
+    return db.scalar(
+        select(Appointment)
+        .where(
+            Appointment.id == entity_id,
+            Appointment.business_id == operation.business_id,
+        )
+        .with_for_update()
+    )
+
+
+def _load_ticket(
+    db: Session,
+    operation: ConversationToolOperation,
+) -> Ticket | None:
+    entity_id = _entity_id(operation)
+    if entity_id is None:
+        return None
+    return db.scalar(
+        select(Ticket)
+        .where(
+            Ticket.id == entity_id,
+            Ticket.business_id == operation.business_id,
+        )
+        .with_for_update()
+    )
+
+
+def _load_customer(
+    db: Session,
+    operation: ConversationToolOperation,
+    customer_id: int,
+) -> Customer | None:
+    return db.scalar(
+        select(Customer)
+        .where(
+            Customer.id == customer_id,
+            Customer.business_id == operation.business_id,
+        )
+        .with_for_update()
+    )
+
+
+def _snapshot_payload(
+    tool_name: str,
+    entity: Any,
+    operation: ConversationToolOperation,
+) -> dict[str, Any]:
+    if isinstance(entity, Appointment):
+        data = {
+            "appointment_id": entity.id,
+            "business_id": entity.business_id,
+            "customer_id": entity.customer_id,
+            "resource_id": entity.resource_id,
+            "appointment_date": entity.appointment_date.isoformat(),
+            "start_time": entity.start_time.isoformat(),
+            "end_time": entity.end_time.isoformat(),
+            "status": entity.status,
+        }
+        if tool_name == "book_appointment":
+            service_id = _canonical_request_args(operation).get("service_id")
+            if service_id is not None:
+                data["service_id"] = service_id
+        messages = {
+            "book_appointment": "Appointment booked successfully.",
+            "cancel_my_appointment": "Appointment cancelled successfully.",
+            "reschedule_my_appointment": "Appointment rescheduled successfully.",
+        }
+        return {
+            "success": True,
+            "message": messages.get(tool_name, "Appointment operation completed."),
+            "data": data,
+        }
+
+    if isinstance(entity, Ticket):
+        return {
+            "success": True,
+            "message": (
+                "Ticket closed successfully."
+                if tool_name == "close_ticket"
+                else "Support ticket created successfully."
+            ),
+            "data": {
+                "ticket_id": entity.id,
+                "customer_id": entity.customer_id,
+                "appointment_id": entity.appointment_id,
+                "status": entity.status,
+                "priority": entity.priority,
+            },
+        }
+
+    if isinstance(entity, Customer):
+        return {
+            "success": True,
+            "message": "Customer profile is ready for the requested operation.",
+            "data": {"customer_id": entity.id},
+        }
+
+    return {"success": True, "message": "Tool operation completed.", "data": {}}
+
+
+def _operation_result_snapshot(
+    *,
+    tool_name: str,
+    output: dict[str, Any],
+    operation: ConversationToolOperation,
+    operation_context: Any,
+) -> dict[str, Any] | None:
+    entity_type, entity_id = _operation_entity_reference(tool_name, output)
+    if tool_name == "create_customer":
+        customer_id = operation_context.customer_id
+        if customer_id is None and entity_id is not None:
+            try:
+                customer_id = int(entity_id)
+            except (TypeError, ValueError):
+                customer_id = None
+        if customer_id is None:
+            return None
+        return {
+            "success": True,
+            "message": "Customer profile is ready for the requested operation.",
+            "data": {"customer_id": customer_id},
+        }
+
+    data = output.get("data")
+    if not isinstance(data, dict):
+        return None
+
+    if entity_type == "appointment":
+        snapshot_data = {
+            key: data.get(key)
+            for key in (
+                "appointment_id",
+                "id",
+                "business_id",
+                "customer_id",
+                "resource_id",
+                "appointment_date",
+                "start_time",
+                "end_time",
+                "status",
+            )
+            if data.get(key) is not None
+        }
+        if "appointment_id" not in snapshot_data and "id" in snapshot_data:
+            snapshot_data["appointment_id"] = snapshot_data.pop("id")
+        if tool_name == "book_appointment":
+            service_id = _canonical_request_args(operation).get("service_id")
+            if service_id is not None:
+                snapshot_data["service_id"] = service_id
+        messages = {
+            "book_appointment": "Appointment booked successfully.",
+            "cancel_my_appointment": "Appointment cancelled successfully.",
+            "reschedule_my_appointment": "Appointment rescheduled successfully.",
+        }
+        return {
+            "success": True,
+            "message": messages.get(tool_name, "Appointment operation completed."),
+            "data": snapshot_data,
+        }
+
+    if entity_type == "ticket":
+        snapshot_data = {
+            key: data.get(key)
+            for key in (
+                "ticket_id",
+                "id",
+                "customer_id",
+                "appointment_id",
+                "status",
+                "priority",
+            )
+            if data.get(key) is not None
+        }
+        if "ticket_id" not in snapshot_data and "id" in snapshot_data:
+            snapshot_data["ticket_id"] = snapshot_data.pop("id")
+        return {
+            "success": True,
+            "message": (
+                "Ticket closed successfully."
+                if tool_name == "close_ticket"
+                else "Support ticket created successfully."
+            ),
+            "data": snapshot_data,
+        }
+
+    return None
+
+
+def _booking_service_linkage_exists(
+    db: Session,
+    operation: ConversationToolOperation,
+    appointment: Appointment,
+    service_id: int,
+) -> bool:
+    service_exists = db.scalar(
+        select(Service.id).where(
+            Service.id == service_id,
+            Service.business_id == operation.business_id,
+        )
+    )
+    if service_exists is None:
+        return False
+    return (
+        db.scalar(
+            select(ResourceService.id).where(
+                ResourceService.resource_id == appointment.resource_id,
+                ResourceService.service_id == service_id,
+            )
+        )
+        is not None
+    )
+
+
+def _reconcile_create_customer(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    args = _canonical_request_args(operation)
+    customer_id = _entity_id(operation)
+    if customer_id is None:
+        if (
+            operation.result_entity_type == "customer"
+            or operation.result_entity_id is not None
+        ):
+            return None
+        customer_id = session.customer_id
+    else:
+        if operation.result_entity_type != "customer":
+            return None
+
+    if (
+        session.id != operation.session_id
+        or session.business_id != operation.business_id
+        or session.customer_id != customer_id
+        or session.customer_verified_at is None
+        or not session.verified_phone_hash
+    ):
+        return None
+
+    customer = _load_customer(db, operation, customer_id)
+    if customer is None:
+        return None
+    phone_hash = args.get("phone_sha256")
+    if phone_hash is not None and _stored_text_hash(customer.phone) != phone_hash:
+        return None
+    return (
+        "customer",
+        str(customer.id),
+        _snapshot_payload("create_customer", customer, operation),
+    )
+
+
+def _reconcile_book_appointment(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if operation.result_entity_type != "appointment":
+        return None
+    args = _canonical_request_args(operation)
+    expected = _canonical_expected(operation)
+    appointment = _load_appointment(db, operation)
+    customer_id = _verified_session_customer_id(session, operation)
+    if appointment is None or customer_id is None:
+        return None
+
+    appointment_date = _parse_iso_date(args.get("appointment_date"))
+    start_time = _parse_iso_time(args.get("start_time"))
+    end_time = _parse_iso_time(expected.get("end_time"))
+    service_id = args.get("service_id")
+    if (
+        appointment.customer_id != customer_id
+        or appointment.status != "BOOKED"
+        or appointment.resource_id != args.get("resource_id")
+        or appointment_date is None
+        or appointment.appointment_date != appointment_date
+        or start_time is None
+        or appointment.start_time != start_time
+        or end_time is None
+        or appointment.end_time != end_time
+        or not isinstance(service_id, int)
+        or not _booking_service_linkage_exists(db, operation, appointment, service_id)
+    ):
+        return None
+    if _stored_text_hash(appointment.special_notes) != args.get("special_notes_sha256"):
+        return None
+    return (
+        "appointment",
+        str(appointment.id),
+        _snapshot_payload("book_appointment", appointment, operation),
+    )
+
+
+def _reconcile_cancel_appointment(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if operation.result_entity_type != "appointment":
+        return None
+    args = _canonical_request_args(operation)
+    appointment = _load_appointment(db, operation)
+    customer_id = _verified_session_customer_id(session, operation)
+    if (
+        appointment is None
+        or customer_id is None
+        or appointment.customer_id != customer_id
+        or appointment.id != args.get("appointment_id")
+        or appointment.status != "CANCELLED"
+    ):
+        return None
+    return (
+        "appointment",
+        str(appointment.id),
+        _snapshot_payload("cancel_my_appointment", appointment, operation),
+    )
+
+
+def _reconcile_reschedule_appointment(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if operation.result_entity_type != "appointment":
+        return None
+    args = _canonical_request_args(operation)
+    expected = _canonical_expected(operation)
+    appointment = _load_appointment(db, operation)
+    customer_id = _verified_session_customer_id(session, operation)
+    new_date = _parse_iso_date(args.get("new_date"))
+    new_start = _parse_iso_time(args.get("new_start_time"))
+    new_end = _parse_iso_time(expected.get("new_end_time"))
+    if (
+        appointment is None
+        or customer_id is None
+        or appointment.customer_id != customer_id
+        or appointment.id != args.get("appointment_id")
+        or appointment.status != "BOOKED"
+        or new_date is None
+        or appointment.appointment_date != new_date
+        or new_start is None
+        or appointment.start_time != new_start
+        or new_end is None
+        or appointment.end_time != new_end
+    ):
+        return None
+    return (
+        "appointment",
+        str(appointment.id),
+        _snapshot_payload("reschedule_my_appointment", appointment, operation),
+    )
+
+
+def _reconcile_raise_ticket(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if operation.result_entity_type != "ticket":
+        return None
+    args = _canonical_request_args(operation)
+    ticket = _load_ticket(db, operation)
+    customer_id = _verified_session_customer_id(session, operation)
+    if (
+        ticket is None
+        or customer_id is None
+        or ticket.customer_id != customer_id
+        or ticket.appointment_id != args.get("appointment_id")
+        or ticket.priority != args.get("priority")
+        or _stored_text_hash(ticket.subject) != args.get("subject_sha256")
+        or _stored_text_hash(ticket.description) != args.get("description_sha256")
+    ):
+        return None
+    return (
+        "ticket",
+        str(ticket.id),
+        _snapshot_payload("raise_ticket", ticket, operation),
+    )
+
+
+def _reconcile_close_ticket(
+    db: Session,
+    operation: ConversationToolOperation,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if operation.result_entity_type != "ticket":
+        return None
+    args = _canonical_request_args(operation)
+    ticket = _load_ticket(db, operation)
+    if (
+        ticket is None
+        or ticket.id != args.get("ticket_id")
+        or ticket.status != "CLOSED"
+    ):
+        return None
+    return (
+        "ticket",
+        str(ticket.id),
+        _snapshot_payload("close_ticket", ticket, operation),
+    )
+
+
+def _reconcile_uncertain_operation(
+    db: Session,
+    operation: ConversationToolOperation,
+    session: ConversationSession,
+) -> tuple[str, str, dict[str, Any]] | None:
+    if not isinstance(operation.canonical_request, dict):
+        return None
+    tool_name = operation.tool_name
+    if tool_name == "create_customer":
+        return _reconcile_create_customer(db, operation, session)
+    if tool_name == "book_appointment":
+        return _reconcile_book_appointment(db, operation, session)
+    if tool_name == "cancel_my_appointment":
+        return _reconcile_cancel_appointment(db, operation, session)
+    if tool_name == "reschedule_my_appointment":
+        return _reconcile_reschedule_appointment(db, operation, session)
+    if tool_name == "raise_ticket":
+        return _reconcile_raise_ticket(db, operation, session)
+    if tool_name == "close_ticket":
+        return _reconcile_close_ticket(db, operation)
+    return None
 
 
 def _append_tool_result(
@@ -435,13 +1059,10 @@ def _execute_claimed_operation(
         try:
             with operation_db.begin():
                 _lock_and_validate_ownership(operation_db, claim)
-                operation = operation_db.scalar(
-                    select(ConversationToolOperation)
-                    .where(
-                        ConversationToolOperation.turn_id == claim.turn_id,
-                        ConversationToolOperation.tool_call_id == call_id,
-                    )
-                    .with_for_update()
+                operation = _operation_for_call(
+                    operation_db,
+                    turn_id=claim.turn_id,
+                    tool_call_id=call_id,
                 )
                 if operation is None:
                     operation = operation_db.scalar(
@@ -452,14 +1073,18 @@ def _execute_claimed_operation(
                         )
                         .with_for_update()
                     )
-                if operation is None or (
-                    operation.tool_name != tool_name
-                    or operation.argument_hash != argument_hash
-                ):
+                if operation is None:
                     raise HTTPException(
                         status_code=409,
                         detail="Tool operation does not match its durable claim.",
                     )
+                _validate_operation_call(
+                    operation,
+                    tool_name=tool_name,
+                    argument_hash=argument_hash,
+                    operation_key=operation_key,
+                    tool_call_id=call_id,
+                )
                 if operation.status in {"succeeded", "failed"}:
                     replay = _stored_tool_message(operation_db, operation, call_id)
                     if replay is None:
@@ -471,11 +1096,17 @@ def _execute_claimed_operation(
                             error_code=operation.error_code,
                             tool_call_id=call_id,
                         )
+                        replay_content = _safe_tool_content(
+                            succeeded=operation.status == "succeeded",
+                            error_code=operation.error_code,
+                        )
+                        if (
+                            operation.status == "succeeded"
+                            and isinstance(operation.result_snapshot, dict)
+                        ):
+                            replay_content = _canonical_json(operation.result_snapshot)
                         replay = ToolMessage(
-                            content=_safe_tool_content(
-                                succeeded=operation.status == "succeeded",
-                                error_code=operation.error_code,
-                            ),
+                            content=replay_content,
                             tool_call_id=call_id,
                             name=tool_name,
                             status=(
@@ -530,6 +1161,12 @@ def _execute_claimed_operation(
                     operation.completed_at = _database_now(operation_db)
                     operation.result_entity_type = entity_type
                     operation.result_entity_id = entity_id
+                    operation.result_snapshot = _operation_result_snapshot(
+                        tool_name=tool_name,
+                        output=output,
+                        operation=operation,
+                        operation_context=operation_context,
+                    )
                     operation.updated_at = operation.completed_at
                     _append_tool_result(
                         operation_db,
@@ -543,14 +1180,20 @@ def _execute_claimed_operation(
         except _ToolExecutionFailed as exc:
             with operation_db.begin():
                 _lock_and_validate_ownership(operation_db, claim)
-                operation = operation_db.scalar(
-                    select(ConversationToolOperation)
-                    .where(
-                        ConversationToolOperation.turn_id == claim.turn_id,
-                        ConversationToolOperation.operation_key == operation_key,
-                    )
-                    .with_for_update()
+                operation = _operation_for_call(
+                    operation_db,
+                    turn_id=claim.turn_id,
+                    tool_call_id=call_id,
                 )
+                if operation is None:
+                    operation = operation_db.scalar(
+                        select(ConversationToolOperation)
+                        .where(
+                            ConversationToolOperation.turn_id == claim.turn_id,
+                            ConversationToolOperation.operation_key == operation_key,
+                        )
+                        .with_for_update()
+                    )
                 if operation is None or operation.status != "pending":
                     raise HTTPException(
                         status_code=409,
@@ -620,6 +1263,15 @@ def _tool_call_ids_for_operation(
     db: Session,
     operation: ConversationToolOperation,
 ) -> list[str]:
+    call_ids = list(
+        dict.fromkeys(
+            ref["tool_call_id"]
+            for ref in _call_refs(operation)
+            if isinstance(ref.get("tool_call_id"), str) and ref.get("tool_call_id")
+        )
+    )
+    if call_ids:
+        return call_ids
     events = db.scalars(
         select(ConversationMessage).where(
             ConversationMessage.turn_id == operation.turn_id,
@@ -661,7 +1313,7 @@ def recover_pending_tool_operations(
 ) -> None:
     unresolved_operation = False
     with db.begin():
-        _lock_and_validate_ownership(db, claim)
+        active_session, _, _ = _lock_and_validate_ownership(db, claim)
         recoverable = db.scalars(
             select(ConversationToolOperation)
             .where(
@@ -689,14 +1341,19 @@ def recover_pending_tool_operations(
                 unresolved_operation = True
                 continue
             if operation.status == "uncertain":
-                result_reference = _authoritative_result_reference(db, operation)
-                if result_reference is None:
+                reconciled = _reconcile_uncertain_operation(
+                    db,
+                    operation,
+                    active_session,
+                )
+                if reconciled is None:
                     unresolved_operation = True
                     continue
+                entity_type, entity_id, result_snapshot = reconciled
                 operation.status = "succeeded"
-                operation.result_entity_type, operation.result_entity_id = (
-                    result_reference
-                )
+                operation.result_entity_type = entity_type
+                operation.result_entity_id = entity_id
+                operation.result_snapshot = result_snapshot
                 operation.claim_fencing_token = claim.fencing_token
                 operation.completed_at = _database_now(db)
                 operation.updated_at = operation.completed_at

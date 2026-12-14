@@ -108,7 +108,19 @@ def create_or_attach_verified_customer(
         if customer is None:
             customer = Customer(business_id=business_id, name=name, phone=phone, email=email)
             db.add(customer)
-            db.flush()
+            try:
+                with db.begin_nested():
+                    db.flush()
+            except IntegrityError:
+                customer = db.scalar(select(Customer).where(
+                    Customer.business_id == business_id,
+                    Customer.phone == phone,
+                ).with_for_update())
+                if customer is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Customer record could not be saved. Retry the request.",
+                    )
         if session.customer_id not in (None, customer.id):
             raise HTTPException(status_code=403, detail="Customer verification is required.")
         session.customer_id = customer.id
