@@ -926,6 +926,10 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                     CustomerMemory.customer_id == self.customer_id,
                 )
             )
+            stored_version = stored.version
+            stored_sequence_no = stored.through_sequence_no
+            stored_summary = stored.summary
+            stored_preferences = dict(stored.preferences)
             stale = upsert_customer_memory(
                 db,
                 business_id=self.business_id,
@@ -933,15 +937,22 @@ class ConversationServicePostgreSQLTests(unittest.TestCase):
                 summary="Stale memory.",
                 preferences={},
                 through_sequence_no=4,
-                expected_version=stored.version,
+                expected_version=stored_version,
             )
+            stale_version = stale.version
+            stale_sequence_no = stale.through_sequence_no
+            stale_summary = stale.summary
+            stale_preferences = dict(stale.preferences)
 
         self.assertEqual(count, 1)
         self.assertIsNotNone(memories[0])
         self.assertIsNotNone(memories[1])
         self.assertIsNone(cross_business)
-        self.assertEqual(stale.version, stored.version)
-        self.assertEqual(stale.through_sequence_no, 5)
+        self.assertEqual(stored_sequence_no, 5)
+        self.assertEqual(stale_version, stored_version)
+        self.assertEqual(stale_sequence_no, stored_sequence_no)
+        self.assertEqual(stale_summary, stored_summary)
+        self.assertEqual(stale_preferences, stored_preferences)
 
 
 if __name__ == "__main__":
