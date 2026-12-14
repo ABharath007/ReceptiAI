@@ -470,6 +470,177 @@ def _safe_tool_content(*, succeeded: bool, error_code: str | None = None) -> str
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
+_APPOINTMENT_HISTORY_FIELDS = (
+    "appointment_id",
+    "resource_id",
+    "service_id",
+    "appointment_date",
+    "start_time",
+    "end_time",
+    "status",
+)
+_TICKET_HISTORY_FIELDS = (
+    "ticket_id",
+    "appointment_id",
+    "subject",
+    "status",
+    "priority",
+    "created_at",
+)
+_RESOURCE_HISTORY_FIELDS = (
+    "resource_id",
+    "name",
+    "resource_type",
+    "bio",
+    "experience_years",
+    "is_active",
+)
+_SERVICE_HISTORY_FIELDS = (
+    "service_id",
+    "name",
+    "description",
+    "duration_minutes",
+    "price",
+    "is_active",
+)
+_KNOWLEDGE_HISTORY_FIELDS = (
+    "knowledge_id",
+    "category",
+    "title",
+    "content",
+)
+_SLOT_HISTORY_FIELDS = (
+    "resource_id",
+    "service_id",
+    "appointment_date",
+    "weekday",
+    "available",
+    "slots",
+)
+_DAY_HISTORY_FIELDS = (
+    "resource_id",
+    "service_id",
+    "start_date",
+    "end_date",
+    "preferred_time",
+    "available_days",
+)
+
+
+def _pick_fields(data: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    return {key: data[key] for key in fields if key in data}
+
+
+def _project_history_list(
+    value: Any,
+    fields: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        _pick_fields(item, fields)
+        for item in value
+        if isinstance(item, dict)
+    ]
+
+
+def _history_tool_data(tool_name: str, data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    if tool_name in {
+        "book_appointment",
+        "cancel_my_appointment",
+        "reschedule_my_appointment",
+    }:
+        return _pick_fields(data, _APPOINTMENT_HISTORY_FIELDS)
+    if tool_name == "list_my_appointments":
+        return {
+            "appointments": _project_history_list(
+                data.get("appointments"), _APPOINTMENT_HISTORY_FIELDS
+            )
+        }
+    if tool_name in {"raise_ticket", "close_ticket"}:
+        return _pick_fields(data, _TICKET_HISTORY_FIELDS)
+    if tool_name in {"list_my_open_tickets", "list_open_tickets"}:
+        return {
+            "tickets": _project_history_list(
+                data.get("tickets"), _TICKET_HISTORY_FIELDS
+            )
+        }
+    if tool_name == "find_available_slots":
+        return _pick_fields(data, _SLOT_HISTORY_FIELDS)
+    if tool_name == "find_available_days":
+        return _pick_fields(data, _DAY_HISTORY_FIELDS)
+    if tool_name == "find_resources_by_service":
+        return {
+            "service_id": data.get("service_id"),
+            "resources": _project_history_list(
+                data.get("resources"), _RESOURCE_HISTORY_FIELDS
+            ),
+        }
+    if tool_name == "find_services_by_resource":
+        return {
+            "resource_id": data.get("resource_id"),
+            "services": _project_history_list(
+                data.get("services"), _SERVICE_HISTORY_FIELDS
+            ),
+        }
+    if tool_name == "find_resource_by_name":
+        return _pick_fields(data, _RESOURCE_HISTORY_FIELDS)
+    if tool_name == "find_service_by_name":
+        return _pick_fields(data, _SERVICE_HISTORY_FIELDS)
+    if tool_name == "search_business_knowledge":
+        results = data.get("results")
+        projected = []
+        if isinstance(results, list):
+            for item in results[:10]:
+                if not isinstance(item, dict):
+                    continue
+                entry = _pick_fields(item, _KNOWLEDGE_HISTORY_FIELDS)
+                content = entry.get("content")
+                if isinstance(content, str) and len(content) > 500:
+                    entry["content"] = content[:500]
+                projected.append(entry)
+        return {"results": projected}
+    return None
+
+
+def _history_tool_content(
+    tool_name: str,
+    output: Any,
+    *,
+    succeeded: bool,
+    error_code: str | None = None,
+    canonical_args: dict[str, Any] | None = None,
+) -> str:
+    payload: dict[str, Any] = {"success": succeeded}
+    if succeeded and isinstance(output, dict):
+        message = output.get("message")
+        if isinstance(message, str) and message:
+            payload["message"] = message
+        data = _history_tool_data(tool_name, output.get("data"))
+        if data is not None:
+            if (
+                tool_name == "book_appointment"
+                and "service_id" not in data
+                and isinstance(canonical_args, dict)
+            ):
+                service_id = canonical_args.get("service_id")
+                if (
+                    type(service_id) is int
+                    and service_id > 0
+                ):
+                    data["service_id"] = service_id
+            payload["data"] = data
+    else:
+        payload["message"] = "Tool operation failed."
+    if succeeded and "message" not in payload:
+        payload["message"] = "Tool operation completed."
+    if error_code and _SAFE_ERROR_CODE.fullmatch(error_code):
+        payload["error_code"] = error_code
+    return _canonical_json(payload)
+
+
 def _stored_tool_message(
     db: Session,
     operation: ConversationToolOperation,
@@ -487,7 +658,11 @@ def _stored_tool_message(
     if event is None:
         return None
     content = event.message
-    if isinstance(operation.result_snapshot, dict):
+    legacy_stub = _safe_tool_content(
+        succeeded=event.event_type != "tool_error",
+        error_code=operation.error_code,
+    )
+    if content == legacy_stub and isinstance(operation.result_snapshot, dict):
         content = _canonical_json(operation.result_snapshot)
     return ToolMessage(
         content=content,
@@ -1037,6 +1212,7 @@ def _append_tool_result(
     succeeded: bool,
     error_code: str | None,
     tool_call_id: str | None = None,
+    output: Any = None,
 ) -> None:
     entity_type = operation.result_entity_type
     entity_id = operation.result_entity_id
@@ -1049,7 +1225,13 @@ def _append_tool_result(
         business_id=claim.business_id,
         session_id=claim.session_id,
         sender="tool",
-        message=_safe_tool_content(succeeded=succeeded, error_code=error_code),
+        message=_history_tool_content(
+            operation.tool_name,
+            output,
+            succeeded=succeeded,
+            error_code=error_code,
+            canonical_args=_canonical_request_args(operation),
+        ),
         event_type="tool_result" if succeeded else "tool_error",
         event_data={
             "operation_id": operation.id,
@@ -1127,6 +1309,11 @@ def _execute_claimed_operation(
                             succeeded=operation.status == "succeeded",
                             error_code=operation.error_code,
                             tool_call_id=call_id,
+                            output=(
+                                operation.result_snapshot
+                                if isinstance(operation.result_snapshot, dict)
+                                else None
+                            ),
                         )
                         replay_content = _safe_tool_content(
                             succeeded=operation.status == "succeeded",
@@ -1206,6 +1393,7 @@ def _execute_claimed_operation(
                         operation=operation,
                         succeeded=True,
                         error_code=operation.error_code,
+                        output=output,
                     )
                     replay = result
                     committed_operation_context = operation_context
@@ -1236,12 +1424,14 @@ def _execute_claimed_operation(
                 operation.completed_at = _database_now(operation_db)
                 operation.updated_at = operation.completed_at
                 operation.error_code = "tool_execution_failed"
+                failure_output = _parse_tool_output(exc.result.content)
                 _append_tool_result(
                     operation_db,
                     claim=claim,
                     operation=operation,
                     succeeded=False,
                     error_code=operation.error_code,
+                    output=failure_output,
                 )
             return ToolMessage(
                 content=_safe_tool_content(
@@ -1398,6 +1588,11 @@ def recover_pending_tool_operations(
                         succeeded=True,
                         error_code=None,
                         tool_call_id=call_id,
+                        output=(
+                            operation.result_snapshot
+                            if isinstance(operation.result_snapshot, dict)
+                            else None
+                        ),
                     )
                 continue
             operation.status = "failed"

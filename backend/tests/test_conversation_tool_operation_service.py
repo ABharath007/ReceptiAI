@@ -24,6 +24,9 @@ from app.models.appointment import Appointment
 from app.models.ticket import Ticket
 from app.ai.tools import close_ticket
 from app.services.conversation_tool_operation_service import (
+    _canonical_json,
+    _history_tool_content,
+    _safe_tool_content,
     persist_tool_call_batch,
     recover_pending_tool_operations,
     wrap_tool_call,
@@ -898,6 +901,368 @@ class ConversationToolOperationServiceTests(unittest.TestCase):
                 [event.message for event in events],
                 ["First attempt.", "Second attempt."],
             )
+
+    def _execute_named_tool(self, name, args, output):
+        call = {
+            "id": f"call-{name}",
+            "name": name,
+            "args": args,
+            "type": "tool_call",
+        }
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db, self.claim, AIMessage(content="", tool_calls=[call])
+            )
+
+        def callback(request):
+            return ToolMessage(
+                content=json.dumps(output),
+                tool_call_id=request.tool_call["id"],
+                name=name,
+                status="success" if output.get("success") else "error",
+            )
+
+        return self._execute(request=self._request(call), callback=callback)
+
+    def _result_events(self, db):
+        return db.scalars(
+            select(ConversationMessage)
+            .where(ConversationMessage.event_type.in_(
+                ["tool_result", "tool_error"]
+            ))
+            .order_by(ConversationMessage.sequence_no)
+        ).all()
+
+    def test_tool_result_event_contains_allowlisted_slot_projection(self):
+        result = self._execute_named_tool(
+            "find_available_slots",
+            {
+                "resource_id": 1,
+                "service_id": 2,
+                "appointment_date": "2030-01-15",
+            },
+            {
+                "success": True,
+                "message": "Available slots found.",
+                "data": {
+                    "resource_id": 1,
+                    "service_id": 2,
+                    "appointment_date": "2030-01-15",
+                    "weekday": "Wednesday",
+                    "available": True,
+                    "slots": ["10:00", "11:00"],
+                    "internal_debug": "MUST_NOT_PERSIST",
+                },
+            },
+        )
+        self.assertEqual(result.status, "success")
+        with Session(self.engine) as db:
+            events = self._result_events(db)
+            self.assertEqual(len(events), 1)
+            payload = json.loads(events[0].message)
+        self.assertEqual(payload["success"], True)
+        self.assertEqual(payload["message"], "Available slots found.")
+        self.assertEqual(payload["data"]["slots"], ["10:00", "11:00"])
+        self.assertEqual(payload["data"]["weekday"], "Wednesday")
+        self.assertNotIn("internal_debug", events[0].message)
+        self.assertNotIn("MUST_NOT_PERSIST", events[0].message)
+
+    def test_tool_result_event_excludes_appointment_pii_and_notes(self):
+        result = self._execute_named_tool(
+            "cancel_my_appointment",
+            {"appointment_id": 5},
+            {
+                "success": True,
+                "message": "Appointment cancelled successfully.",
+                "data": {
+                    "appointment_id": 5,
+                    "business_id": 1,
+                    "customer_id": 10,
+                    "resource_id": 1,
+                    "appointment_date": "2030-01-15",
+                    "start_time": "10:00:00",
+                    "end_time": "10:30:00",
+                    "status": "BOOKED",
+                    "special_notes": "Secret note",
+                    "customer_phone": "+15551234567",
+                },
+            },
+        )
+        self.assertEqual(result.status, "success")
+        with Session(self.engine) as db:
+            events = self._result_events(db)
+            self.assertEqual(len(events), 1)
+            payload = json.loads(events[0].message)
+        data = payload["data"]
+        self.assertEqual(data["appointment_id"], 5)
+        self.assertEqual(data["status"], "BOOKED")
+        self.assertEqual(data["start_time"], "10:00:00")
+        for forbidden in (
+            "special_notes",
+            "Secret note",
+            "customer_phone",
+            "+15551234567",
+            "business_id",
+            "customer_id",
+        ):
+            self.assertNotIn(forbidden, events[0].message)
+
+    def test_tool_error_event_uses_only_safe_failure_content(self):
+        result = self._execute_named_tool(
+            "find_available_slots",
+            {"resource_id": 1, "service_id": 2, "appointment_date": "2030-01-15"},
+            {
+                "success": False,
+                "message": "leaked +15551234567 token secret-value",
+                "data": {"preferred_time": "25:99"},
+            },
+        )
+        self.assertEqual(result.status, "error")
+        with Session(self.engine) as db:
+            events = self._result_events(db)
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].event_type, "tool_error")
+            payload = json.loads(events[0].message)
+        self.assertEqual(payload["success"], False)
+        self.assertEqual(payload["message"], "Tool operation failed.")
+        self.assertEqual(payload["error_code"], "tool_execution_failed")
+        self.assertNotIn("+15551234567", events[0].message)
+        self.assertNotIn("secret-value", events[0].message)
+        self.assertNotIn("preferred_time", events[0].message)
+
+    def test_read_only_tool_result_survives_decode_and_reencode(self):
+        self._execute_named_tool(
+            "find_available_days",
+            {
+                "resource_id": 1,
+                "service_id": 2,
+                "date_request": "next week",
+            },
+            {
+                "success": True,
+                "message": "Found 2 available date(s).",
+                "data": {
+                    "resource_id": 1,
+                    "service_id": 2,
+                    "start_date": "2030-01-13",
+                    "end_date": "2030-01-19",
+                    "preferred_time": None,
+                    "available_days": ["2030-01-15", "2030-01-16"],
+                    "internal": "drop-me",
+                },
+            },
+        )
+        with Session(self.engine) as db:
+            events = db.scalars(
+                select(ConversationMessage).order_by(
+                    ConversationMessage.sequence_no
+                )
+            ).all()
+            messages = decode_history(events)
+        self.assertEqual(len(messages), 2)
+        tool_message = messages[1]
+        self.assertEqual(tool_message.name, "find_available_days")
+        content = json.loads(tool_message.content)
+        self.assertEqual(
+            content["data"]["available_days"], ["2030-01-15", "2030-01-16"]
+        )
+        self.assertNotIn("drop-me", tool_message.content)
+        reencoded = encode_messages(messages, turn_id=self.turn_id)
+        self.assertEqual(reencoded[1]["event_type"], "tool_result")
+        self.assertEqual(reencoded[1]["message"], tool_message.content)
+
+    def test_recovery_result_event_uses_safe_projection_shape(self):
+        call = self._call()
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db, self.claim, AIMessage(content="", tool_calls=[call])
+            )
+            customer = Customer(
+                business_id=1,
+                name="Recovered",
+                phone="+15550000000",
+            )
+            db.add(customer)
+            db.flush()
+            session = db.get(ConversationSession, self.session_id)
+            session.customer_id = customer.id
+            session.customer_verified_at = datetime.now(timezone.utc)
+            session.verified_phone_hash = "c" * 64
+            operation = db.scalar(select(ConversationToolOperation))
+            operation.status = "uncertain"
+            operation.result_entity_type = "customer"
+            operation.result_entity_id = str(customer.id)
+            turn = db.get(ConversationTurn, self.turn_id)
+            turn.fencing_token = 2
+            db.commit()
+
+        recovered_claim = ConversationTurnClaim(
+            turn_id=self.turn_id,
+            session_id=self.session_id,
+            business_id=1,
+            fencing_token=2,
+            attempt_count=2,
+        )
+        with Session(self.engine) as db:
+            recover_pending_tool_operations(db, recovered_claim)
+            events = self._result_events(db)
+        self.assertEqual(len(events), 1)
+        payload = json.loads(events[0].message)
+        self.assertEqual(payload["success"], True)
+        self.assertNotIn("phone", events[0].message)
+        self.assertNotIn("+15550000000", events[0].message)
+
+    def test_knowledge_projection_limits_results_and_truncates_content(self):
+        result = self._execute_named_tool(
+            "search_business_knowledge",
+            {"query": "hours"},
+            {
+                "success": True,
+                "message": "Found 12 relevant knowledge item(s).",
+                "data": {
+                    "results": [
+                        {
+                            "knowledge_id": index,
+                            "category": "hours",
+                            "title": f"Item {index}",
+                            "content": "x" * 600,
+                            "internal_note": "drop-me",
+                        }
+                        for index in range(12)
+                    ]
+                },
+            },
+        )
+        self.assertEqual(result.status, "success")
+        with Session(self.engine) as db:
+            events = self._result_events(db)
+            self.assertEqual(len(events), 1)
+            payload = json.loads(events[0].message)
+        results = payload["data"]["results"]
+        self.assertEqual(len(results), 10)
+        self.assertEqual(results[0]["knowledge_id"], 0)
+        self.assertEqual(results[-1]["knowledge_id"], 9)
+        for entry in results:
+            self.assertEqual(len(entry["content"]), 500)
+            self.assertNotIn("internal_note", entry)
+        self.assertNotIn("drop-me", events[0].message)
+
+    def test_book_projection_includes_service_id_from_canonical_args(self):
+        output = {
+            "success": True,
+            "message": "Appointment booked successfully.",
+            "data": {
+                "appointment_id": 5,
+                "business_id": 1,
+                "customer_id": 10,
+                "resource_id": 1,
+                "appointment_date": "2030-01-15",
+                "start_time": "10:00:00",
+                "end_time": "10:30:00",
+                "status": "BOOKED",
+                "special_notes": "Secret note",
+            },
+        }
+        with_args = json.loads(
+            _history_tool_content(
+                "book_appointment",
+                output,
+                succeeded=True,
+                canonical_args={"service_id": 30},
+            )
+        )
+        self.assertEqual(with_args["data"]["service_id"], 30)
+        self.assertEqual(with_args["data"]["appointment_id"], 5)
+        for forbidden in (
+            "business_id",
+            "customer_id",
+            "special_notes",
+            "Secret note",
+        ):
+            self.assertNotIn(forbidden, json.dumps(with_args))
+
+        without_args = json.loads(
+            _history_tool_content(
+                "book_appointment", output, succeeded=True
+            )
+        )
+        self.assertNotIn("service_id", without_args["data"])
+
+    def test_replay_uses_persisted_history_projection_for_new_events(self):
+        with Session(self.engine) as db:
+            context, ticket_id = self._close_ticket_context(db, customer_id=10)
+        call = {
+            "id": "close-replay-2",
+            "name": "close_ticket",
+            "args": {"ticket_id": ticket_id},
+            "type": "tool_call",
+        }
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db, self.claim, AIMessage(content="", tool_calls=[call])
+            )
+        token = set_context(context)
+        try:
+            wrap_tool_call(self._request(call), self._execute_close_ticket_tool)
+            with Session(self.engine) as db:
+                event = db.scalar(
+                    select(ConversationMessage).where(
+                        ConversationMessage.event_type == "tool_result"
+                    )
+                )
+                persisted_content = event.message
+            replay = wrap_tool_call(
+                self._request(call),
+                lambda request: self.fail(
+                    "Replay must not re-execute the tool."
+                ),
+            )
+        finally:
+            reset_context(token)
+            context.db.close()
+        self.assertEqual(replay.content, persisted_content)
+        self.assertIn('"subject"', replay.content)
+        self.assertNotIn("customer_id", replay.content)
+
+    def test_legacy_stub_event_falls_back_to_result_snapshot(self):
+        with Session(self.engine) as db:
+            context, ticket_id = self._close_ticket_context(db, customer_id=10)
+        call = {
+            "id": "close-replay-3",
+            "name": "close_ticket",
+            "args": {"ticket_id": ticket_id},
+            "type": "tool_call",
+        }
+        with Session(self.engine) as db:
+            persist_tool_call_batch(
+                db, self.claim, AIMessage(content="", tool_calls=[call])
+            )
+        token = set_context(context)
+        try:
+            wrap_tool_call(self._request(call), self._execute_close_ticket_tool)
+            with Session(self.engine) as db:
+                event = db.scalar(
+                    select(ConversationMessage).where(
+                        ConversationMessage.event_type == "tool_result"
+                    )
+                )
+                event.message = _safe_tool_content(
+                    succeeded=True, error_code=None
+                )
+                operation = db.scalar(select(ConversationToolOperation))
+                snapshot_json = _canonical_json(operation.result_snapshot)
+                db.commit()
+            replay = wrap_tool_call(
+                self._request(call),
+                lambda request: self.fail(
+                    "Replay must not re-execute the tool."
+                ),
+            )
+        finally:
+            reset_context(token)
+            context.db.close()
+        self.assertEqual(replay.content, snapshot_json)
+        self.assertIn('"status":"CLOSED"', replay.content)
 
 
 if __name__ == "__main__":
