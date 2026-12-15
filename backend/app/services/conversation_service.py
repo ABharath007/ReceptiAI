@@ -717,16 +717,17 @@ def append_conversation_event_in_transaction(
     tool_operation_id: str | None = None,
     idempotency_key: str | None = None,
     provider_message_id: str | None = None,
+    allow_inactive_session: bool = False,
 ) -> tuple[ConversationMessage, bool]:
     """Append an event without committing the caller's transaction."""
     stored_event_type = _event_type(event_type)
-    if db.scalar(
-        select(ConversationSession.id).where(
-            ConversationSession.id == session_id,
-            ConversationSession.business_id == business_id,
-            ConversationSession.status == "active",
-        )
-    ) is None:
+    session_conditions = [
+        ConversationSession.id == session_id,
+        ConversationSession.business_id == business_id,
+    ]
+    if not allow_inactive_session:
+        session_conditions.append(ConversationSession.status == "active")
+    if db.scalar(select(ConversationSession.id).where(*session_conditions)) is None:
         raise HTTPException(status_code=404, detail="Conversation session not found.")
     if turn_id is not None and db.scalar(
         select(ConversationTurn.id).where(
@@ -934,7 +935,15 @@ def validate_business(db: Session, business_id: int) -> Business:
 
 
 def create_session(db: Session, business_id: int, customer_id: int) -> ConversationSession:
-    """Compatibility operation for the existing agent; not public auth."""
+    """Compatibility operation for the existing agent; not public auth.
+
+    .. deprecated::
+        Legacy helper with no production callers. It creates sessions
+        without credentials, channel identity, or ``expires_at``, so the
+        resulting session cannot run a validated conversation turn
+        (``validate_conversation_session_for_turn`` rejects a missing
+        expiry). Use ``create_conversation_session`` instead.
+    """
     _business_or_404(db, business_id)
     customer = db.scalar(
         select(Customer).where(
@@ -967,7 +976,15 @@ def add_message(
     sender: str,
     message: str,
 ) -> ConversationMessage:
-    """Compatibility wrapper; new callers should pass the trusted business ID."""
+    """Compatibility wrapper; new callers should pass the trusted business ID.
+
+    .. deprecated::
+        Legacy helper with no production callers. It resolves the
+        business from the session row and accepts unvalidated event
+        types. Use ``append_conversation_event`` (or
+        ``append_conversation_event_in_transaction`` inside an existing
+        transaction) instead.
+    """
     session = db.get(ConversationSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Conversation session not found")
@@ -987,6 +1004,13 @@ def add_message(
 
 
 def create_summary(db: Session, session_id: int, summary: str) -> ConversationSummary:
+    """Legacy summary writer; no production callers.
+
+    .. deprecated::
+        Conversation summaries are currently only manageable through the
+        staff-facing ``/conversation-summaries`` API and are not consumed
+        by the agent pipeline. Do not use this helper for new code.
+    """
     if db.get(ConversationSession, session_id) is None:
         raise HTTPException(status_code=404, detail="Conversation session not found")
     record = ConversationSummary(session_id=session_id, summary=summary)
@@ -1001,6 +1025,13 @@ def create_summary(db: Session, session_id: int, summary: str) -> ConversationSu
 
 
 def end_session(db: Session, session_id: int, ended_at: datetime) -> ConversationSession:
+    """Legacy session closer; no production callers.
+
+    .. deprecated::
+        Use ``close_conversation_session`` (or
+        ``expire_conversation_session``), which atomically clears resume
+        credentials and verification state.
+    """
     session = db.get(ConversationSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="Conversation session not found")

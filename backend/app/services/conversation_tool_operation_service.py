@@ -61,6 +61,27 @@ _ENTITY_TYPES = {
     "raise_ticket": "ticket",
     "close_ticket": "ticket",
 }
+# Tools that can mutate authoritative business state. They require
+# reconciliation against business state before an uncertain operation
+# can be resolved.
+_BUSINESS_MUTATING_TOOLS = frozenset(_ENTITY_TYPES)
+# Explicit allowlist of registered tools that cannot mutate business
+# state. Any tool NOT listed here — including tools registered in the
+# future — is treated as mutating so uncertain operations stay
+# protected until reconciled or manually resolved.
+_READ_ONLY_TOOLS = frozenset(
+    {
+        "search_business_knowledge",
+        "find_available_slots",
+        "find_available_days",
+        "find_resources_by_service",
+        "find_services_by_resource",
+        "find_resource_by_name",
+        "find_service_by_name",
+        "list_my_appointments",
+        "list_my_open_tickets",
+    }
+)
 _SAFE_ERROR_CODE = re.compile(r"[a-z0-9_]{1,64}\Z")
 
 
@@ -1213,6 +1234,8 @@ def _append_tool_result(
     error_code: str | None,
     tool_call_id: str | None = None,
     output: Any = None,
+    resolution: dict[str, Any] | None = None,
+    allow_inactive_session: bool = False,
 ) -> None:
     entity_type = operation.result_entity_type
     entity_id = operation.result_entity_id
@@ -1220,6 +1243,13 @@ def _append_tool_result(
     if result_call_id is None:
         raise RuntimeError("Tool result event requires a tool-call ID.")
     call_id_hash = hashlib.sha256(result_call_id.encode("utf-8")).hexdigest()
+    event_data = {
+        "operation_id": operation.id,
+        "result_entity_type": entity_type,
+        "result_entity_id": entity_id,
+    }
+    if resolution is not None:
+        event_data["resolution"] = resolution
     append_conversation_event_in_transaction(
         db,
         business_id=claim.business_id,
@@ -1233,16 +1263,13 @@ def _append_tool_result(
             canonical_args=_canonical_request_args(operation),
         ),
         event_type="tool_result" if succeeded else "tool_error",
-        event_data={
-            "operation_id": operation.id,
-            "result_entity_type": entity_type,
-            "result_entity_id": entity_id,
-        },
+        event_data=event_data,
         tool_call_id=result_call_id,
         tool_name=operation.tool_name,
         turn_id=claim.turn_id,
         tool_operation_id=operation.id,
         idempotency_key=f"tool-operation:{operation.id}:result:{call_id_hash}",
+        allow_inactive_session=allow_inactive_session,
     )
 
 
@@ -1529,10 +1556,127 @@ def _tool_call_ids_for_operation(
     return list(dict.fromkeys(call_ids))
 
 
+def _close_orphaned_tool_calls(
+    db: Session,
+    *,
+    claim: ConversationTurnClaim,
+    turn_id: str,
+    allow_inactive_session: bool = False,
+) -> int:
+    """Append error events for persisted tool calls that have no result.
+
+    Guarantees decode_history never sees unanswered tool calls after
+    recovery or manual reconciliation. Idempotent via deterministic
+    idempotency keys.
+    """
+    call_events = db.scalars(
+        select(ConversationMessage).where(
+            ConversationMessage.session_id == claim.session_id,
+            ConversationMessage.turn_id == turn_id,
+            ConversationMessage.event_type == "tool_call",
+        )
+    ).all()
+    result_events = db.scalars(
+        select(ConversationMessage).where(
+            ConversationMessage.session_id == claim.session_id,
+            ConversationMessage.turn_id == turn_id,
+            ConversationMessage.event_type.in_(("tool_result", "tool_error")),
+        )
+    ).all()
+    answered = {
+        event.tool_call_id for event in result_events if event.tool_call_id
+    }
+    closed = 0
+    for event in call_events:
+        for call in event.tool_calls or []:
+            if not isinstance(call, dict):
+                continue
+            call_id = call.get("id")
+            name = call.get("name")
+            if (
+                not isinstance(call_id, str)
+                or not call_id
+                or call_id in answered
+            ):
+                continue
+            if not isinstance(name, str) or not name:
+                continue
+            append_conversation_event_in_transaction(
+                db,
+                business_id=claim.business_id,
+                session_id=claim.session_id,
+                sender="tool",
+                message=_safe_tool_content(
+                    succeeded=False,
+                    error_code="tool_execution_failed",
+                ),
+                event_type="tool_error",
+                event_data={
+                    "orphaned_tool_call": True,
+                    "reason": "missing_tool_result",
+                },
+                tool_call_id=call_id,
+                tool_name=name,
+                turn_id=turn_id,
+                idempotency_key=(
+                    f"turn:{turn_id}:orphan-tool-error:"
+                    f"{hashlib.sha256(call_id.encode('utf-8')).hexdigest()}"
+                ),
+                allow_inactive_session=allow_inactive_session,
+            )
+            answered.add(call_id)
+            closed += 1
+    return closed
+
+
+def _resolve_operation_failure(
+    db: Session,
+    *,
+    claim: ConversationTurnClaim,
+    operation: ConversationToolOperation,
+    error_code: str,
+    call_ids: list[str],
+    resolution: dict[str, Any] | None = None,
+    allow_inactive_session: bool = False,
+) -> None:
+    now = _database_now(db)
+    operation.status = "failed"
+    operation.completed_at = now
+    operation.updated_at = now
+    operation.claim_fencing_token = claim.fencing_token
+    operation.error_code = error_code
+    for call_id in call_ids:
+        _append_tool_result(
+            db,
+            claim=claim,
+            operation=operation,
+            succeeded=False,
+            error_code=error_code,
+            tool_call_id=call_id,
+            resolution=resolution,
+            allow_inactive_session=allow_inactive_session,
+        )
+
+
+def _prepare_transaction_boundary(db: Session) -> None:
+    """End a read-only autobegun transaction before ``db.begin()``.
+
+    Callers may hand in a session that already holds an autobegun
+    transaction containing only reads (for example after route-level
+    lookups). That transaction is rolled back so the service's atomic
+    unit can begin. A transaction with pending writes is never
+    discarded — ``Session.begin`` will raise instead, surfacing the
+    caller bug rather than hiding it.
+    """
+    if db.in_transaction() and not (db.new or db.dirty or db.deleted):
+        db.rollback()
+
+
 def recover_pending_tool_operations(
     db: Session,
     claim: ConversationTurnClaim,
 ) -> None:
+    _prepare_transaction_boundary(db)
     unresolved_operation = False
     with db.begin():
         active_session, _, _ = _lock_and_validate_ownership(db, claim)
@@ -1556,11 +1700,23 @@ def recover_pending_tool_operations(
             call_ids = _tool_call_ids_for_operation(db, operation)
             if not call_ids and operation.tool_call_id is not None:
                 call_ids = [operation.tool_call_id]
+            mutating = operation.tool_name not in _READ_ONLY_TOOLS
             if not call_ids:
-                operation.status = "uncertain"
-                operation.updated_at = _database_now(db)
-                operation.error_code = "missing_tool_call_identity"
-                unresolved_operation = True
+                if mutating:
+                    operation.status = "uncertain"
+                    operation.updated_at = _database_now(db)
+                    operation.error_code = "missing_tool_call_identity"
+                    unresolved_operation = True
+                else:
+                    # Read-only tools have no business side effects, so a
+                    # missing durable call identity can never wedge a turn.
+                    _resolve_operation_failure(
+                        db,
+                        claim=claim,
+                        operation=operation,
+                        error_code="unresolvable_operation",
+                        call_ids=[],
+                    )
                 continue
             if operation.status == "uncertain":
                 reconciled = _reconcile_uncertain_operation(
@@ -1569,7 +1725,16 @@ def recover_pending_tool_operations(
                     active_session,
                 )
                 if reconciled is None:
-                    unresolved_operation = True
+                    if mutating:
+                        unresolved_operation = True
+                        continue
+                    _resolve_operation_failure(
+                        db,
+                        claim=claim,
+                        operation=operation,
+                        error_code="unresolvable_operation",
+                        call_ids=call_ids,
+                    )
                     continue
                 entity_type, entity_id, result_snapshot = reconciled
                 operation.status = "succeeded"
@@ -1609,6 +1774,8 @@ def recover_pending_tool_operations(
                     error_code=operation.error_code,
                     tool_call_id=call_id,
                 )
+        if not unresolved_operation:
+            _close_orphaned_tool_calls(db, claim=claim, turn_id=claim.turn_id)
     if unresolved_operation:
         with db.begin():
             _, turn = _lock_session_and_turn(db, claim)
@@ -1630,3 +1797,211 @@ def recover_pending_tool_operations(
                 "reconciliation; it was not retried."
             ),
         )
+
+
+def resolve_turn_operation_reconciliation(
+    db: Session,
+    *,
+    business_id: int,
+    turn_id: str,
+    resolved_by: str,
+    confirm_no_business_effect: bool = False,
+) -> dict[str, Any]:
+    """Resolve a terminally failed turn's unfinished tool operations.
+
+    Authorized callers (staff API) use this after a turn failed with
+    ``execution_outcome_unknown``. Pending operations are failed safely
+    (they never executed). Uncertain operations are first reconciled
+    against authoritative business state; read-only operations that
+    cannot be reconciled are failed because they have no side effects.
+    Mutating operations that remain unreconciled require explicit
+    ``confirm_no_business_effect`` attestation and are recorded as
+    manually resolved failures with the resolver identity in the
+    persisted event audit data.
+
+    The turn is then marked terminally failed with
+    ``reconciliation_resolved`` so the session can accept new turns.
+
+    Retention note: sessions containing operations resolved through
+    this path (``error_code='manual_resolution'``) must be excluded
+    from conversation-message cleanup so the resolver identity and
+    basis recorded in the ``tool_error`` event audit data survive.
+    """
+    if (
+        not isinstance(resolved_by, str)
+        or not resolved_by.strip()
+        or len(resolved_by) > 255
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="A resolver identity is required.",
+        )
+    resolved_by = resolved_by.strip()
+    summary: dict[str, Any] = {
+        "turn_id": turn_id,
+        "already_resolved": False,
+        "succeeded": 0,
+        "failed": 0,
+        "orphaned_calls_closed": 0,
+    }
+    _prepare_transaction_boundary(db)
+    with db.begin():
+        turn = db.scalar(
+            select(ConversationTurn)
+            .where(
+                ConversationTurn.id == turn_id,
+                ConversationTurn.business_id == business_id,
+            )
+            .with_for_update()
+        )
+        if turn is None:
+            raise HTTPException(status_code=404, detail="Conversation turn not found.")
+        if (
+            turn.status == "failed"
+            and turn.failure_code == "reconciliation_resolved"
+        ):
+            summary["already_resolved"] = True
+            return summary
+        if not (
+            turn.status == "failed"
+            and turn.failure_code == "execution_outcome_unknown"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="This turn does not require reconciliation.",
+            )
+        session = db.scalar(
+            select(ConversationSession)
+            .where(
+                ConversationSession.id == turn.session_id,
+                ConversationSession.business_id == business_id,
+            )
+            .with_for_update()
+        )
+        if session is None:
+            raise HTTPException(status_code=404, detail="Conversation session not found.")
+
+        claim = ConversationTurnClaim(
+            turn_id=turn.id,
+            session_id=turn.session_id,
+            business_id=business_id,
+            fencing_token=turn.fencing_token,
+            attempt_count=turn.attempt_count,
+        )
+        operations = db.scalars(
+            select(ConversationToolOperation)
+            .where(
+                ConversationToolOperation.turn_id == turn.id,
+                ConversationToolOperation.status.in_(("pending", "uncertain")),
+            )
+            .order_by(ConversationToolOperation.created_at)
+            .with_for_update()
+        ).all()
+
+        mutating_manual = []
+        for operation in operations:
+            call_ids = _tool_call_ids_for_operation(db, operation)
+            if not call_ids and operation.tool_call_id is not None:
+                call_ids = [operation.tool_call_id]
+            if operation.status == "pending":
+                _resolve_operation_failure(
+                    db,
+                    claim=claim,
+                    operation=operation,
+                    error_code="not_committed_before_recovery",
+                    call_ids=call_ids,
+                    resolution={
+                        "actor": resolved_by,
+                        "basis": "pending_never_executed",
+                    },
+                    allow_inactive_session=True,
+                )
+                summary["failed"] += 1
+                continue
+
+            reconciled = _reconcile_uncertain_operation(db, operation, session)
+            if reconciled is not None:
+                entity_type, entity_id, result_snapshot = reconciled
+                now = _database_now(db)
+                operation.status = "succeeded"
+                operation.result_entity_type = entity_type
+                operation.result_entity_id = entity_id
+                operation.result_snapshot = result_snapshot
+                operation.claim_fencing_token = turn.fencing_token
+                operation.completed_at = now
+                operation.updated_at = now
+                operation.error_code = None
+                for call_id in call_ids:
+                    _append_tool_result(
+                        db,
+                        claim=claim,
+                        operation=operation,
+                        succeeded=True,
+                        error_code=None,
+                        tool_call_id=call_id,
+                        output=(
+                            result_snapshot
+                            if isinstance(result_snapshot, dict)
+                            else None
+                        ),
+                        allow_inactive_session=True,
+                    )
+                summary["succeeded"] += 1
+                continue
+
+            if operation.tool_name not in _READ_ONLY_TOOLS:
+                mutating_manual.append((operation, call_ids))
+                continue
+
+            _resolve_operation_failure(
+                db,
+                claim=claim,
+                operation=operation,
+                error_code="unresolvable_operation",
+                call_ids=call_ids,
+                resolution={
+                    "actor": resolved_by,
+                    "basis": "read_only_no_business_effect",
+                },
+                allow_inactive_session=True,
+            )
+            summary["failed"] += 1
+
+        if mutating_manual and not confirm_no_business_effect:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Reconciling mutating tool operations as failed requires "
+                    "confirm_no_business_effect after verifying business state."
+                ),
+            )
+        for operation, call_ids in mutating_manual:
+            _resolve_operation_failure(
+                db,
+                claim=claim,
+                operation=operation,
+                error_code="manual_resolution",
+                call_ids=call_ids,
+                resolution={
+                    "actor": resolved_by,
+                    "basis": "manual_confirmed_no_business_effect",
+                },
+                allow_inactive_session=True,
+            )
+            summary["failed"] += 1
+
+        summary["orphaned_calls_closed"] = _close_orphaned_tool_calls(
+            db,
+            claim=claim,
+            turn_id=turn.id,
+            allow_inactive_session=True,
+        )
+
+        now = _database_now(db)
+        turn.failure_code = "reconciliation_resolved"
+        if turn.completed_at is None:
+            turn.completed_at = now
+        turn.lease_expires_at = None
+        turn.updated_at = now
+        db.flush()
+    return summary

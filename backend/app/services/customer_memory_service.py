@@ -1,3 +1,14 @@
+"""Customer memory persistence.
+
+Current integration status:
+
+- ``get_customer_memory`` is called by the conversation orchestrator for
+  verified customers and the result is injected into the agent context.
+- ``upsert_customer_memory`` has no production caller yet; nothing in the
+  conversation pipeline extracts or writes memories. Records therefore
+  only exist when created by tests or future extraction jobs.
+"""
+
 import json
 from collections.abc import Mapping
 from typing import Any

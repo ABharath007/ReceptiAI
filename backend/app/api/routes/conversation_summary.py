@@ -1,3 +1,11 @@
+"""Staff-facing CRUD for conversation summaries.
+
+Integration status: summaries are stored per session and manageable via
+this API, but the agent pipeline does not read them — history is always
+rebuilt from ``conversation_messages`` via ``decode_history``. There is
+no automatic summarization job.
+"""
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
