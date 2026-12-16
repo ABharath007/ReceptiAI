@@ -25,6 +25,7 @@ from app.api.routes.conversation_summary import router as conversation_summary_r
 from app.api.routes.chat import router as chat_router
 from app.api.routes.auth import router as auth_router
 from app.api.routes.customer_verification import router as customer_verification_router
+from app.api.routes.whatsapp_simulator import router as whatsapp_simulator_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -101,6 +102,7 @@ app.include_router(conversation_summary_router)
 app.include_router(chat_router)
 app.include_router(auth_router)
 app.include_router(customer_verification_router)
+app.include_router(whatsapp_simulator_router)
 @app.get("/")
 def home():
     return {"message": "Welcome to ReceptiAI!"}

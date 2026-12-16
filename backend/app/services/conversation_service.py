@@ -28,7 +28,8 @@ from app.models.conversation_turn import ConversationTurn
 
 WEB_CHANNEL = "web"
 WEBSITE_CHANNEL = "website"
-SUPPORTED_CHANNELS = {WEB_CHANNEL, WEBSITE_CHANNEL}
+WHATSAPP_CHANNEL = "whatsapp"
+SUPPORTED_CHANNELS = {WEB_CHANNEL, WEBSITE_CHANNEL, WHATSAPP_CHANNEL}
 EVENT_TYPE_ALIASES = {
     "user": "user_message",
     "user_message": "user_message",
@@ -394,6 +395,77 @@ def resume_conversation_session(
     except Exception:
         db.rollback()
         raise
+
+
+def resume_or_create_conversation_session(
+    db: Session,
+    business_id: int,
+    *,
+    channel: str,
+    channel_identity: str,
+    expires_in: timedelta,
+    now: datetime | None = None,
+) -> ConversationSession:
+    """Resume the active session for a channel identity or create one.
+
+    Unlike ``resume_conversation_session`` this does not require the raw
+    session credential: server-to-server channels (for example the
+    development WhatsApp simulator) prove identity through the provider-
+    asserted sender value, which is hashed with the same business/channel
+    domain separation used at creation time. The raw credential generated
+    for a new session is discarded — it is never exposed to the caller.
+    """
+    _validate_channel(channel)
+    _validate_ttl(expires_in)
+    instant = _utc_now(now)
+    if not isinstance(channel_identity, str) or not channel_identity:
+        raise HTTPException(status_code=422, detail="Invalid channel identity.")
+    identity_hash = _hash(
+        f"receptiai-conversation-identity\0{business_id}\0{channel}\0{channel_identity}"
+    )
+
+    for attempt in range(MAX_SEQUENCE_RETRIES):
+        session = db.scalar(
+            select(ConversationSession)
+            .where(
+                ConversationSession.business_id == business_id,
+                ConversationSession.channel == channel,
+                ConversationSession.active_identity_hash == identity_hash,
+                ConversationSession.status == "active",
+            )
+            .with_for_update()
+        )
+        if session is not None:
+            expires_at = _database_datetime_as_utc(session.expires_at)
+            if expires_at is not None and expires_at > instant:
+                session.last_activity_at = instant
+                session.expires_at = instant + expires_in
+                db.commit()
+                db.refresh(session)
+                return session
+            # Expired identity: fall through — create_conversation_session
+            # expires the stale row under the same lock before inserting.
+
+        try:
+            session, _credential = create_conversation_session(
+                db,
+                business_id,
+                expires_in=expires_in,
+                channel=channel,
+                channel_identity=channel_identity,
+                now=instant,
+            )
+            return session
+        except HTTPException as exc:
+            if exc.status_code == 409 and attempt + 1 < MAX_SEQUENCE_RETRIES:
+                # A concurrent request claimed this identity between our
+                # lookup and insert; loop back and resume its session.
+                continue
+            raise
+    raise HTTPException(
+        status_code=409,
+        detail="Could not resolve a conversation for this identity.",
+    )
 
 
 def validate_conversation_session_for_turn(
