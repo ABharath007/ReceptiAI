@@ -24,6 +24,7 @@ from app.services.conversation_service import (
     WEBSITE_CHANNEL,
     WEB_CHANNEL,
     create_conversation_session,
+    find_active_session_by_credential,
     resume_conversation_session,
 )
 from app.services.conversation_orchestrator import orchestrate_conversation
@@ -50,11 +51,35 @@ def chat(
     credential = get_session_credential(browser_request, business.id)
     session = None
     if credential:
-        require_csrf_token(
-            browser_request,
-            business_id=business.id,
-            credential=credential,
-        )
+        try:
+            require_csrf_token(
+                browser_request,
+                business_id=business.id,
+                credential=credential,
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                recovery_session = find_active_session_by_credential(
+                    db,
+                    business_id=business.id,
+                    credential=credential,
+                )
+                if (
+                    recovery_session is not None
+                    and recovery_session.channel in (WEBSITE_CHANNEL, WEB_CHANNEL)
+                ):
+                    csrf_error = JSONResponse(
+                        status_code=403,
+                        content={"detail": exc.detail},
+                    )
+                    set_session_cookies(
+                        csrf_error,
+                        business_id=business.id,
+                        identity=identity,
+                        credential=credential,
+                    )
+                    return csrf_error
+            raise
         for channel in (WEBSITE_CHANNEL, WEB_CHANNEL):
             try:
                 session = resume_conversation_session(

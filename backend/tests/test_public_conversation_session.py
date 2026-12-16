@@ -659,3 +659,156 @@ class PublicConversationSessionTests(unittest.TestCase):
         self.assertEqual(complete_widget.call_args.kwargs["business_id"], 1)
         self.assertEqual(complete_widget.call_args.kwargs["session_id"], session_id)
         self.assertEqual(complete_widget.call_args.kwargs["channel"], "website")
+
+    def test_missing_csrf_header_gets_fresh_token_and_retry_resumes_session(self):
+        first_response, first_invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        session_id = first_invoke.call_args.kwargs["session"].id
+        credential_before = self.client.cookies.get(
+            session_credential_cookie_name(1)
+        )
+        self.csrf_tokens.clear()
+
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
+        ) as orchestrator:
+            denied = self._chat()
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.json()["detail"], "CSRF validation failed.")
+            orchestrator.assert_not_called()
+            fresh_token = denied.headers.get("x-csrf-token")
+            self.assertTrue(fresh_token)
+            self.assertEqual(
+                self.client.cookies.get(session_credential_cookie_name(1)),
+                credential_before,
+            )
+
+            self.csrf_tokens[1] = fresh_token
+            retried = self._chat()
+
+        self.assertEqual(retried.status_code, 200, retried.text)
+        orchestrator.assert_called_once()
+        self.assertEqual(
+            orchestrator.call_args.kwargs["session"].id, session_id
+        )
+
+    def test_incorrect_csrf_header_gets_fresh_token_and_retry_succeeds(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        self.csrf_tokens[1] = "0" * 64
+
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
+        ) as orchestrator:
+            denied = self._chat()
+            self.assertEqual(denied.status_code, 403)
+            orchestrator.assert_not_called()
+            fresh_token = denied.headers.get("x-csrf-token")
+            self.assertTrue(fresh_token)
+            self.assertNotEqual(fresh_token, "0" * 64)
+
+            self.csrf_tokens[1] = fresh_token
+            retried = self._chat()
+
+        self.assertEqual(retried.status_code, 200, retried.text)
+        orchestrator.assert_called_once()
+
+    def test_csrf_recovery_retry_preserves_idempotency_key_without_duplicate_turn(self):
+        first, _invoke = self._invoke_chat(idempotency_key="refresh-key")
+        self.assertEqual(first.status_code, 200)
+        self.csrf_tokens.clear()
+
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
+        ) as orchestrator:
+            denied = self._chat(idempotency_key="refresh-key")
+            self.assertEqual(denied.status_code, 403)
+            orchestrator.assert_not_called()
+            self.csrf_tokens[1] = denied.headers["x-csrf-token"]
+            retried = self._chat(idempotency_key="refresh-key")
+
+        self.assertEqual(retried.status_code, 200, retried.text)
+        self.assertEqual(retried.json(), {"response": "Hello"})
+        self.assertEqual(retried.headers.get("idempotency-replayed"), "true")
+        orchestrator.assert_not_called()
+        with Session(self.engine) as db:
+            turns = db.scalars(select(ConversationTurn)).all()
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(
+            turns[0].idempotency_key_hash,
+            hashlib.sha256(b"refresh-key").hexdigest(),
+        )
+
+    def test_denied_csrf_request_creates_no_session_or_turn(self):
+        first_response, first_invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        session_id = first_invoke.call_args.kwargs["session"].id
+        self.csrf_tokens.clear()
+
+        with patch(
+            "app.api.routes.chat.orchestrate_conversation",
+            side_effect=self._complete_mock_turn,
+        ) as orchestrator:
+            denied = self._chat()
+
+        self.assertEqual(denied.status_code, 403)
+        orchestrator.assert_not_called()
+        with Session(self.engine) as db:
+            sessions = db.scalars(select(ConversationSession)).all()
+            turns = db.scalars(select(ConversationTurn)).all()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0].id, session_id)
+        self.assertEqual(len(turns), 1)
+
+    def test_invalid_origin_receives_no_csrf_token(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        self.csrf_tokens.clear()
+
+        denied = self._chat(origin="https://attacker.example")
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn("x-csrf-token", denied.headers)
+
+    def test_unknown_credential_receives_no_csrf_token(self):
+        forged = "forged-credential-value"
+        forged_csrf = "0" * 64
+        self.client.cookies.set(
+            session_credential_cookie_name(1),
+            forged,
+            domain="testserver.local",
+            path="/",
+        )
+        self.client.cookies.set(
+            csrf_cookie_name(1),
+            forged_csrf,
+            domain="testserver.local",
+            path="/",
+        )
+        self.csrf_tokens[1] = forged_csrf
+
+        denied = self._chat()
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn("x-csrf-token", denied.headers)
+        with Session(self.engine) as db:
+            self.assertIsNone(db.scalar(select(ConversationSession)))
+
+    def test_expired_session_credential_receives_no_csrf_token(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        with Session(self.engine) as db:
+            session = db.scalar(select(ConversationSession))
+            session.expires_at = datetime.now(timezone.utc) - timedelta(
+                seconds=1
+            )
+            db.commit()
+        self.csrf_tokens.clear()
+
+        denied = self._chat()
+
+        self.assertEqual(denied.status_code, 403)
+        self.assertNotIn("x-csrf-token", denied.headers)

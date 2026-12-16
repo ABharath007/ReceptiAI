@@ -397,6 +397,30 @@ def resume_conversation_session(
         raise
 
 
+def find_active_session_by_credential(
+    db: Session,
+    *,
+    business_id: int,
+    credential: str,
+    now: datetime | None = None,
+) -> ConversationSession | None:
+    """Return the active, unexpired session for a raw credential, or None.
+
+    Read-only: performs no writes and does not slide session expiry.
+    """
+    instant = _utc_now(now)
+    if not isinstance(credential, str) or not credential:
+        return None
+    return db.scalar(
+        select(ConversationSession).where(
+            ConversationSession.business_id == business_id,
+            ConversationSession.access_token_hash == _hash(credential),
+            ConversationSession.status == "active",
+            ConversationSession.expires_at > instant,
+        )
+    )
+
+
 def resume_or_create_conversation_session(
     db: Session,
     business_id: int,
