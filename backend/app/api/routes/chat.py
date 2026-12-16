@@ -1,7 +1,8 @@
 import logging
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.conversation_cookies import (
@@ -14,10 +15,12 @@ from app.api.conversation_cookies import (
 )
 from app.config import get_conversation_settings
 from app.database.database import get_db
+from app.models.conversation_message import ConversationMessage
 from app.models.conversation_session import ConversationSession
 from app.schemas.chat import (
     ChatRequest,
     ChatResponse,
+    ConversationHistoryResponse,
 )
 from app.services.business_identity_service import resolve_public_business
 from app.services.conversation_service import (
@@ -192,3 +195,56 @@ def chat(
     )
 
     return ChatResponse(response=result.response)
+
+
+@router.get("/history", response_model=ConversationHistoryResponse)
+def chat_history(
+    browser_request: Request,
+    response: Response,
+    business_slug: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    """Return customer-visible history for the caller's own anonymous session.
+
+    Read-only: validates Origin and the session credential cookie without
+    CSRF (safe method), never creates a session, and does not slide expiry.
+    Only user_message/assistant_message events are exposed; tool calls,
+    tool results/errors, legacy rows, and all internal metadata are excluded.
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    require_allowed_browser_origin(browser_request)
+    business = resolve_public_business(db, business_slug)
+    credential = get_session_credential(browser_request, business.id)
+    if not credential:
+        raise HTTPException(
+            status_code=401,
+            detail="Conversation authorization is required.",
+        )
+    session = find_active_session_by_credential(
+        db,
+        business_id=business.id,
+        credential=credential,
+    )
+    if session is None or session.channel not in (WEBSITE_CHANNEL, WEB_CHANNEL):
+        raise HTTPException(status_code=404, detail="Conversation session not found.")
+
+    messages = db.scalars(
+        select(ConversationMessage)
+        .where(
+            ConversationMessage.session_id == session.id,
+            ConversationMessage.event_type.in_(
+                ("user_message", "assistant_message")
+            ),
+        )
+        .order_by(ConversationMessage.sequence_no)
+    ).all()
+    return ConversationHistoryResponse(
+        messages=[
+            {
+                "sender": message.sender,
+                "message": message.message,
+                "sequence_no": message.sequence_no,
+            }
+            for message in messages
+        ]
+    )

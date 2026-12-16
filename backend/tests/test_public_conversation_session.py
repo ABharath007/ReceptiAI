@@ -812,3 +812,241 @@ class PublicConversationSessionTests(unittest.TestCase):
 
         self.assertEqual(denied.status_code, 403)
         self.assertNotIn("x-csrf-token", denied.headers)
+
+    def _get_history(self, business_slug="clinic-one", *, origin=ORIGIN):
+        return self.client.get(
+            "/chat/history",
+            params={"business_slug": business_slug},
+            headers={"Origin": origin},
+        )
+
+    def test_history_returns_own_conversation_in_sequence_order_without_csrf(self):
+        first, first_invoke = self._invoke_chat(message="Hello")
+        self.assertEqual(first.status_code, 200)
+        session_id = first_invoke.call_args.kwargs["session"].id
+        second, _second_invoke = self._invoke_chat(message="Book a visit")
+        self.assertEqual(second.status_code, 200)
+        self.csrf_tokens.clear()
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json(),
+            {
+                "messages": [
+                    {"sender": "user", "message": "Hello", "sequence_no": 1},
+                    {"sender": "assistant", "message": "Hello", "sequence_no": 2},
+                    {
+                        "sender": "user",
+                        "message": "Book a visit",
+                        "sequence_no": 3,
+                    },
+                    {"sender": "assistant", "message": "Hello", "sequence_no": 4},
+                ]
+            },
+        )
+        for message in response.json()["messages"]:
+            self.assertEqual(set(message), {"sender", "message", "sequence_no"})
+
+    def test_history_empty_session_returns_empty_list(self):
+        identity = new_browser_identity()
+        with Session(self.engine) as db:
+            _session, credential = create_conversation_session(
+                db,
+                1,
+                expires_in=TEST_TTL,
+                channel="website",
+                channel_identity=identity,
+            )
+        self.client.cookies.set(
+            session_credential_cookie_name(1),
+            credential,
+            domain="testserver.local",
+            path="/",
+        )
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"messages": []})
+
+    def test_history_missing_credential_is_rejected(self):
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json()["detail"],
+            "Conversation authorization is required.",
+        )
+
+    def test_history_invalid_credential_is_rejected(self):
+        self.client.cookies.set(
+            session_credential_cookie_name(1),
+            "forged-credential-value",
+            domain="testserver.local",
+            path="/",
+        )
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_history_expired_session_is_rejected(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        with Session(self.engine) as db:
+            session = db.scalar(select(ConversationSession))
+            session.expires_at = datetime.now(timezone.utc) - timedelta(
+                seconds=1
+            )
+            db.commit()
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_history_closed_session_is_rejected(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        with Session(self.engine) as db:
+            session = db.scalar(select(ConversationSession))
+            session.status = "closed"
+            session.access_token_hash = None
+            session.active_identity_hash = None
+            db.commit()
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_history_credential_from_other_business_is_rejected(self):
+        identity = new_browser_identity()
+        with Session(self.engine) as db:
+            _session, other_credential = create_conversation_session(
+                db,
+                2,
+                expires_in=TEST_TTL,
+                channel="website",
+                channel_identity=identity,
+            )
+        self.client.cookies.set(
+            session_credential_cookie_name(1),
+            other_credential,
+            domain="testserver.local",
+            path="/",
+        )
+
+        cross = self._get_history("clinic-one")
+        self.assertEqual(cross.status_code, 404)
+
+        self.client.cookies.delete(
+            session_credential_cookie_name(1),
+            domain="testserver.local",
+            path="/",
+        )
+        self.client.cookies.set(
+            session_credential_cookie_name(2),
+            other_credential,
+            domain="testserver.local",
+            path="/",
+        )
+        own = self._get_history("clinic-two")
+        self.assertEqual(own.status_code, 200, own.text)
+        self.assertEqual(own.json(), {"messages": []})
+
+    def test_history_rejects_untrusted_origin(self):
+        first_response, _invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+
+        response = self._get_history(origin="https://attacker.example")
+
+        self.assertEqual(response.status_code, 403)
+
+    def test_history_excludes_tool_events_and_internal_metadata(self):
+        first_response, first_invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        session_id = first_invoke.call_args.kwargs["session"].id
+        with Session(self.engine) as db:
+            next_sequence = (
+                db.scalar(
+                    select(func.max(ConversationMessage.sequence_no)).where(
+                        ConversationMessage.session_id == session_id
+                    )
+                )
+                or 0
+            ) + 1
+            db.add_all(
+                [
+                    ConversationMessage(
+                        session_id=session_id,
+                        sender="assistant",
+                        message="internal tool call payload",
+                        sequence_no=next_sequence,
+                        event_type="tool_call",
+                        tool_calls=[{"id": "c1", "name": "book", "args": {}}],
+                        turn_id="turn-x",
+                        tool_name="book_appointment",
+                    ),
+                    ConversationMessage(
+                        session_id=session_id,
+                        sender="tool",
+                        message="raw tool output with entity ids",
+                        sequence_no=next_sequence + 1,
+                        event_type="tool_result",
+                        tool_call_id="c1",
+                        tool_name="book_appointment",
+                        turn_id="turn-x",
+                    ),
+                    ConversationMessage(
+                        session_id=session_id,
+                        sender="tool",
+                        message="tool failure detail",
+                        sequence_no=next_sequence + 2,
+                        event_type="tool_error",
+                        tool_call_id="c2",
+                        tool_name="book_appointment",
+                    ),
+                    ConversationMessage(
+                        session_id=session_id,
+                        sender="system",
+                        message="legacy internal note",
+                        sequence_no=next_sequence + 3,
+                        event_type="legacy_message",
+                    ),
+                ]
+            )
+            db.commit()
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            response.json(),
+            {
+                "messages": [
+                    {"sender": "user", "message": "Hello", "sequence_no": 1},
+                    {"sender": "assistant", "message": "Hello", "sequence_no": 2},
+                ]
+            },
+        )
+
+    def test_history_get_creates_no_session_and_preserves_session_state(self):
+        first_response, first_invoke = self._invoke_chat()
+        self.assertEqual(first_response.status_code, 200)
+        session_id = first_invoke.call_args.kwargs["session"].id
+        before = self._session(session_id)
+        expiry_before = before.expires_at
+        activity_before = before.last_activity_at
+
+        response = self._get_history()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("set-cookie", response.headers)
+        with Session(self.engine) as db:
+            sessions = db.scalars(select(ConversationSession)).all()
+        self.assertEqual(len(sessions), 1)
+        after = self._session(session_id)
+        self.assertEqual(after.expires_at, expiry_before)
+        self.assertEqual(after.last_activity_at, activity_before)
+        self.assertEqual(after.status, "active")

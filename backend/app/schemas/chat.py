@@ -10,3 +10,13 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     response: str
+
+
+class PublicConversationMessage(BaseModel):
+    sender: str
+    message: str
+    sequence_no: int
+
+
+class ConversationHistoryResponse(BaseModel):
+    messages: list[PublicConversationMessage]
