@@ -19,6 +19,7 @@
 import type {
   ChatRequest,
   ChatResponse,
+  ConversationHistoryResponse,
   PublicBusinessResponse,
 } from "./types";
 
@@ -29,12 +30,14 @@ let csrfToken: string | null = null;
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
+  readonly retryAfter: string | null;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, retryAfter: string | null = null) {
     super(detail);
     this.name = "ApiError";
     this.status = status;
     this.detail = detail;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -108,6 +111,7 @@ async function apiRequest<T>(
     throw new ApiError(
       response.status,
       extractDetail(payload, `Request failed with status ${response.status}`),
+      response.headers.get("Retry-After"),
     );
   }
 
@@ -136,4 +140,12 @@ export function sendChatMessage(
     body: request,
     idempotencyKey,
   });
+}
+
+export function getConversationHistory(
+  slug: string,
+): Promise<ApiResult<ConversationHistoryResponse>> {
+  return apiRequest<ConversationHistoryResponse>(
+    `/chat/history?business_slug=${encodeURIComponent(slug)}`,
+  );
 }

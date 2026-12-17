@@ -17,3 +17,13 @@ export interface PublicBusinessResponse {
   name: string;
   industry: string;
 }
+
+export interface ConversationHistoryMessage {
+  sender: "user" | "assistant";
+  message: string;
+  sequence_no: number;
+}
+
+export interface ConversationHistoryResponse {
+  messages: ConversationHistoryMessage[];
+}

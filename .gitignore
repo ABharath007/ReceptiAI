@@ -43,3 +43,6 @@ htmlcov/
 
 # Alembic migrations cache (if needed later)
 alembic/versions/__pycache__/
+
+# Local database backups
+backups/
